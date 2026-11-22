@@ -9,7 +9,8 @@ events, invalid signatures, and temporary delivery failures.
 
 The current version supports webhook endpoint registration and paginated
 inspection, a local destination allowlist, consistent API errors, Swagger UI,
-bounded signed HTTP delivery, a versioned event model, and a PostgreSQL schema
+bounded signed HTTP delivery with persisted attempts, a versioned event model,
+and a PostgreSQL schema
 managed by Flyway. A standalone demo receiver verifies signatures and timestamps,
 processes duplicate events idempotently, and exposes run-scoped inspection/reset.
 
@@ -411,6 +412,41 @@ A response is HTTP evidence only: even a `2xx` does not prove that the receiver
 processed the event correctly. A timeout also does not prove that processing
 failed; inspect the receiver's run state to check the fictional side effect.
 
+## Delivery Attempt Records
+
+`WebhookDeliveryService.deliver(endpointId, signedEvent, attemptNumber)` delivers
+to a registered endpoint and records the attempt in PostgreSQL. It checks the
+stored destination and payload limit before creating an `IN_PROGRESS` record,
+then performs the signed HTTP call and stores its outcome.
+
+Each record contains its ID, endpoint ID, run ID, event ID, attempt number,
+start/completion timestamps, elapsed milliseconds, observed HTTP status, and
+failure reason. Timestamps come from PostgreSQL; elapsed time is measured with
+a monotonic clock around the HTTP call, excluding database writes.
+
+| Outcome | Meaning |
+| --- | --- |
+| `IN_PROGRESS` | Recorded before the HTTP call; no final result recorded |
+| `HTTP_RESPONSE` | A complete bounded response, including `3xx`, `4xx`, and `5xx` |
+| `FAILED` | `TIMEOUT`, `RESPONSE_TOO_LARGE`, `NETWORK_ERROR`, `INTERRUPTED`, or `INTERNAL_ERROR` |
+
+HTTP status is nullable: a connection failure has no status, while a body
+timeout or size-limit failure can retain a status received with the headers.
+Records contain no request/response bodies, URLs, signing headers, keys, or
+raw exception messages. `HTTP_RESPONSE` does not imply successful processing;
+inspect the status and the demo receiver's run state.
+
+Attempt numbers are positive and supplied by the caller. Reusing the same
+number for the same run, event, and endpoint is rejected before another HTTP
+call. Intentional redeliveries use distinct numbers; the service does not retry.
+
+The service rejects calls inside an existing database transaction. Each write
+uses a short transaction: the initial insert commits before HTTP, and the
+completion write happens afterward. If the
+initial insert fails, nothing is sent. If the process stops or completion cannot
+be recorded, the row remains `IN_PROGRESS`; it is not automatically retried or
+reported as success. A database error after HTTP does not undo receiver effects.
+
 ## Destination And Request Policy
 
 The default allowlist contains these exact origins:
@@ -475,6 +511,11 @@ Already-applied migrations are not executed again on restart. Add a new
 versioned migration for subsequent schema changes rather than editing one
 that has already been applied.
 
+`V2__create_webhook_delivery_attempts.sql` adds `webhook_delivery_attempts`,
+with an endpoint foreign key, a unique run/event/endpoint/attempt-number
+combination, and constraints on outcomes, status codes, and completion fields.
+It preserves existing endpoints and does not change `V1`.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -526,6 +567,17 @@ redirect rejection, exact/oversized fixed-length and chunked responses, stalled
 headers, continuously slow bodies, connection failures, truncated bodies, and
 interruption cleanup. Subscriber tests check cancellation and byte limits
 across multiple buffers, including late subscriptions after cancellation.
+
+Delivery persistence tests require Docker Desktop:
+
+```powershell
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=WebhookDeliveryServiceTest,WebhookDeliveryAttemptRepositoryTest,WebhookDeliveryPersistenceTest" test
+```
+
+They verify upgrades from an existing V1 schema, database constraints, real HTTP
+outcomes, concurrent attempts, committed in-progress records, cancellation,
+and database-write failures without false success or duplicate HTTP sends.
+`WebhookDeliveryServiceTest` alone runs without Docker.
 
 Event tests run independently without Docker:
 
