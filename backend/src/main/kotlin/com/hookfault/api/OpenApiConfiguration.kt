@@ -10,6 +10,6 @@ class OpenApiConfiguration {
     @Bean
     fun hookFaultOpenApi(): OpenAPI = OpenAPI().info(
         Info().title("HookFault API").version("0.1.0")
-            .description("Local webhook endpoint registration and inspection. Registration does not send a webhook."),
+            .description("Local webhook endpoint registration, inspection, and signed happy-path test runs. Registration does not send a webhook."),
     )
 }

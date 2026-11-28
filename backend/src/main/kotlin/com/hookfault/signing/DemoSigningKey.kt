@@ -11,12 +11,14 @@ private const val DEMO_KEY_BYTES = 32
 private const val DEMO_KEY_FILE = "HOOKFAULT_DEMO_SIGNING_KEY_FILE"
 private const val UNREADABLE_KEY = "$DEMO_KEY_FILE must point to a readable demo signing key file."
 
+class DemoSigningKeyUnavailableException : IllegalStateException("Demo signing key is not configured.")
+
 @Component
 class DemoSigningKey(environment: Environment) {
     private val bytes = environment.getProperty(DEMO_KEY_FILE)?.let(::readKey)
 
     fun requireBytes(): ByteArray =
-        checkNotNull(bytes) { "Demo signing key is not configured." }.copyOf()
+        bytes?.copyOf() ?: throw DemoSigningKeyUnavailableException()
 
     private fun readKey(file: String): ByteArray {
         check(file.isNotBlank()) { UNREADABLE_KEY }

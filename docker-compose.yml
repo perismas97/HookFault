@@ -21,6 +21,7 @@ services:
     build:
       context: ./backend
     environment:
+      SERVER_ADDRESS: 0.0.0.0
       HOOKFAULT_DATABASE_URL: jdbc:postgresql://postgres:5432/hookfault
       HOOKFAULT_DATABASE_USERNAME: hookfault
       HOOKFAULT_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-hookfault}

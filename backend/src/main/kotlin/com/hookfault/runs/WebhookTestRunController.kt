@@ -1,0 +1,58 @@
+package com.hookfault.runs
+
+import com.hookfault.api.ApiErrorResponse
+import io.swagger.v3.oas.annotations.Operation
+import io.swagger.v3.oas.annotations.Parameter
+import io.swagger.v3.oas.annotations.headers.Header
+import io.swagger.v3.oas.annotations.media.Content
+import io.swagger.v3.oas.annotations.media.Schema
+import io.swagger.v3.oas.annotations.responses.ApiResponse
+import io.swagger.v3.oas.annotations.responses.ApiResponses
+import io.swagger.v3.oas.annotations.tags.Tag
+import jakarta.validation.Valid
+import org.springframework.http.CacheControl
+import org.springframework.http.MediaType
+import org.springframework.http.ResponseEntity
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.PathVariable
+import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.RequestBody
+import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RestController
+import java.net.URI
+import java.util.UUID
+
+@RestController
+@RequestMapping("/api/v1/test-runs", produces = [MediaType.APPLICATION_JSON_VALUE])
+@Tag(name = "Test runs", description = "Execute and inspect single-event happy-path webhook runs.")
+@ApiResponses(
+    ApiResponse(responseCode = "400", description = "Invalid input, run ID, or disallowed stored destination.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "404", description = "Endpoint or run does not exist.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "405", description = "Unsupported method.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "406", description = "Unsupported response format.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "413", description = "Request body exceeds 16,384 bytes.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "500", description = "Unexpected server or persistence failure; no automatic resend.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+)
+class WebhookTestRunController(private val service: WebhookTestRunService) {
+    @PostMapping(consumes = [MediaType.APPLICATION_JSON_VALUE])
+    @Operation(summary = "Execute a happy-path test run", description = "Synchronously creates one fictional event and makes one bounded signed delivery. HTTP_ACCEPTED means a complete 2xx response, not verified consumer side effects. A receiver failure is recorded in the created run, not returned as an API error.")
+    @ApiResponse(responseCode = "201", description = "Run created, including runs whose delivery failed.", headers = [Header(name = "Location", description = "Relative URL for this run.", schema = Schema(type = "string"))])
+    @ApiResponse(responseCode = "415", description = "Send application/json.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
+    @ApiResponse(responseCode = "503", description = "No demo signing key configured.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
+    fun execute(@Valid @RequestBody request: ExecuteWebhookTestRunRequest): ResponseEntity<WebhookTestRunResponse> {
+        val run = service.execute(UUID.fromString(request.endpointId))
+        return ResponseEntity.created(URI("/api/v1/test-runs/${run.id}")).cacheControl(CacheControl.noStore()).body(run)
+    }
+
+    @GetMapping("/{id}")
+    @Operation(summary = "Inspect a test run", description = "Reads the persisted event and delivery evidence without resending it.")
+    @ApiResponse(responseCode = "200", description = "Stored run, including an unfinished run.")
+    fun get(
+        @Parameter(description = "Canonical run UUID.", schema = Schema(type = "string", format = "uuid"))
+        @PathVariable("id") value: String,
+    ): ResponseEntity<WebhookTestRunResponse> {
+        val id = if (value.length == 36) runCatching { UUID.fromString(value) }.getOrNull() else null
+        if (id == null || !id.toString().equals(value, ignoreCase = true)) throw InvalidTestRunIdException()
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.get(id))
+    }
+}

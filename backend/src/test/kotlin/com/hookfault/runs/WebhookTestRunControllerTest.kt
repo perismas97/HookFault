@@ -1,0 +1,145 @@
+package com.hookfault.runs
+
+import com.hookfault.api.ApiExceptionHandler
+import com.hookfault.delivery.WebhookAttemptOutcome
+import com.hookfault.endpoints.WebhookEndpointNotFoundException
+import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.WebhookEventEnvelope
+import com.hookfault.events.WebhookEventType
+import com.hookfault.http.ApiRequestBodyLimitFilter
+import com.hookfault.signing.DemoSigningKeyUnavailableException
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
+import org.mockito.Mockito
+import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter
+import org.springframework.test.web.servlet.MvcResult
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import org.springframework.test.web.servlet.setup.StandaloneMockMvcBuilder
+import org.springframework.validation.beanvalidation.LocalValidatorFactoryBean
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.module.kotlin.KotlinModule
+import java.time.Instant
+import java.util.UUID
+
+class WebhookTestRunControllerTest {
+    private val path = "/api/v1/test-runs"
+    private val service = Mockito.mock(WebhookTestRunService::class.java)
+    private val mapper = JsonMapper.builder().addModule(KotlinModule.Builder().build()).build()
+    private val validator = LocalValidatorFactoryBean().apply { afterPropertiesSet() }
+    private val mvc = MockMvcBuilders.standaloneSetup(WebhookTestRunController(service))
+        .setControllerAdvice(ApiExceptionHandler()).setValidator(validator)
+        .setMessageConverters(JacksonJsonHttpMessageConverter(mapper))
+        .addFilters<StandaloneMockMvcBuilder>(ApiRequestBodyLimitFilter(mapper)).build()
+    private val id = UUID.randomUUID()
+    private val endpoint = UUID.randomUUID()
+    private val now = Instant.parse("2026-11-27T10:00:00Z")
+    private val run = WebhookTestRunResponse(
+        id, endpoint, "HAPPY_PATH", WebhookTestRunStatus.HTTP_ACCEPTED, now, now,
+        WebhookEventEnvelope(1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, now, id,
+            DemoUserCreatedPayload(UUID.randomUUID(), "Demo user")),
+        TestRunAttemptResponse(UUID.randomUUID(), 1, WebhookAttemptOutcome.HTTP_RESPONSE, 204, null, 15, now, now),
+    )
+
+    @AfterEach
+    fun closeValidator() = validator.close()
+
+    @Test
+    fun createsARunWithAnExplicitSafeResponseLocationAndNoCache() {
+        Mockito.`when`(service.execute(endpoint)).thenReturn(run)
+        val result = mvc.perform(post(path).contentType("application/json").content("""{"endpointId":"$endpoint"}""")).andReturn()
+        assertThat(result.response.status).isEqualTo(201)
+        assertThat(result.response.getHeader("Location")).isEqualTo("$path/$id")
+        assertThat(result.response.getHeader("Cache-Control")).isEqualTo("no-store")
+        val body = mapper.readTree(result.response.contentAsString)
+        assertThat(body.size()).isEqualTo(8)
+        assertThat(body.path("attempt").size()).isEqualTo(8)
+        assertThat(body.path("id").asString()).isEqualTo(id.toString())
+        assertThat(body.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+        assertThat(result.response.contentAsString).doesNotContain("signature", "secret", "event_body")
+        Mockito.verify(service).execute(endpoint)
+    }
+
+    @Test
+    fun readsUppercaseCanonicalIdsWithoutExecutingAnotherRun() {
+        Mockito.`when`(service.get(id)).thenReturn(run)
+        val result = mvc.perform(get("$path/${id.toString().uppercase()}")).andReturn()
+        assertThat(result.response.status).isEqualTo(200)
+        assertThat(result.response.getHeader("Cache-Control")).isEqualTo("no-store")
+        Mockito.verify(service).get(id)
+        Mockito.verifyNoMoreInteractions(service)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["{", "{}", "null", "[]", "{\"endpointId\":null}", "{\"endpointId\":{}}", "{\"endpointId\":[]}"])
+    fun rejectsMalformedOrMissingInputBeforeExecuting(body: String) {
+        problem(mvc.perform(post(path).contentType("application/json").content(body)).andReturn(), 400, "INVALID_JSON")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["", "invalid", "1-1-1-1-1", "00000000000000000000000000000000"])
+    fun returnsSafeFieldValidationForNonCanonicalEndpointIds(value: String) {
+        val result = mvc.perform(post(path).contentType("application/json")
+            .content(mapper.writeValueAsString(mapOf("endpointId" to value)))).andReturn()
+        problem(result, 400, "VALIDATION_FAILED")
+        assertThat(mapper.readTree(result.response.contentAsString).path("errors").first().path("field").asString())
+            .isEqualTo("endpointId")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["url", "payload", "scenario"])
+    fun rejectsUnsupportedFieldsInsteadOfSilentlyRunningAnotherScenario(field: String) {
+        val body = mapper.writeValueAsString(mapOf("endpointId" to endpoint.toString(), field to "do-not-expose"))
+        val result = mvc.perform(post(path).contentType("application/json").content(body)).andReturn()
+        problem(result, 400, "INVALID_JSON")
+        assertThat(result.response.contentAsString).doesNotContain("do-not-expose")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["invalid", "1-1-1-1-1", "00000000000000000000000000000000"])
+    fun rejectsInvalidRunIdsWithoutCallingTheService(value: String) {
+        problem(mvc.perform(get("$path/$value")).andReturn(), 400, "INVALID_RUN_ID")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @Test
+    fun distinguishesAMissingRunAndAMissingEndpoint() {
+        Mockito.`when`(service.get(id)).thenThrow(WebhookTestRunNotFoundException())
+        problem(mvc.perform(get("$path/$id")).andReturn(), 404, "RUN_NOT_FOUND")
+        Mockito.`when`(service.execute(endpoint)).thenThrow(WebhookEndpointNotFoundException())
+        problem(mvc.perform(post(path).contentType("application/json").content("""{"endpointId":"$endpoint"}""")).andReturn(),
+            404, "ENDPOINT_NOT_FOUND")
+    }
+
+    @Test
+    fun reportsUnavailableSigningWithoutExposingKeyDetails() {
+        Mockito.`when`(service.execute(endpoint)).thenThrow(DemoSigningKeyUnavailableException())
+        val result = mvc.perform(post("$path?token=do-not-expose").contentType("application/json")
+            .content("""{"endpointId":"$endpoint"}""")).andReturn()
+        problem(result, 503, "SIGNING_NOT_CONFIGURED")
+        assertThat(result.response.contentAsString).doesNotContain("do-not-expose", "HOOKFAULT_DEMO_SIGNING_KEY_FILE", "/run/secrets")
+    }
+
+    @Test
+    fun appliesTheExistingBodyLimitBeforeExecution() {
+        problem(mvc.perform(post(path).contentType("application/json").content("x".repeat(16385))).andReturn(),
+            413, "REQUEST_TOO_LARGE")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    private fun problem(result: MvcResult, status: Int, code: String) {
+        assertThat(result.response.status).isEqualTo(status)
+        assertThat(result.response.contentType).startsWith("application/problem+json")
+        val body = mapper.readTree(result.response.contentAsString)
+        assertThat(body.size()).isEqualTo(7)
+        assertThat(body.path("code").asString()).isEqualTo(code)
+        assertThat(body.path("instance").asString()).doesNotContain("?")
+    }
+}

@@ -8,10 +8,10 @@ events, invalid signatures, and temporary delivery failures.
 ## Status
 
 The current version supports webhook endpoint registration and paginated
-inspection, a local destination allowlist, consistent API errors, Swagger UI,
-bounded signed HTTP delivery with persisted attempts, a versioned event model,
-and a PostgreSQL schema
-managed by Flyway. A standalone demo receiver verifies signatures and timestamps,
+inspection, synchronous happy-path test runs, a local destination allowlist,
+consistent API errors, Swagger UI, bounded signed HTTP delivery with persisted
+attempts, a versioned event model, and a PostgreSQL schema managed by Flyway.
+A standalone demo receiver verifies signatures and timestamps,
 processes duplicate events idempotently, and exposes run-scoped inspection/reset.
 
 ## Stack
@@ -156,6 +156,64 @@ contact the receiver, or send a webhook; the receiver need not be running.
 For a backend running on the host, register `http://127.0.0.1:8090/webhooks`
 instead.
 
+## Execute A Happy-Path Run
+
+With the Docker Compose services running and the shared demo signing key
+configured, execute from PowerShell:
+
+```powershell
+$endpoint = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/webhook-endpoints -ContentType application/json -Body (@{
+    name = "Demo receiver"
+    url = "http://demo-receiver:8090/webhooks"
+} | ConvertTo-Json)
+
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+    endpointId = $endpoint.id
+} | ConvertTo-Json)
+
+$run | ConvertTo-Json -Depth 8
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$($run.id)"
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($run.id)"
+```
+
+The Docker hostname in the registered URL lets the backend contact the receiver
+container. If both applications run directly on the host, use
+`http://127.0.0.1:8090/webhooks` instead and configure their shared key file.
+
+`POST /api/v1/test-runs` accepts only a registered `endpointId`. It generates
+one fictional `demo.user.created` event, persists its exact UTF-8 bytes, signs
+them with the configured key, sends one bounded request, and records the
+attempt and run result. No arbitrary payload, URL, or scenario fields are
+accepted. The call is synchronous and does not retry.
+
+The response is `201 Created` with a relative `Location` pointing to
+`GET /api/v1/test-runs/{id}`. It contains `id`, `endpointId`, `scenario`,
+`status`, creation/completion timestamps, the fictional `event`, and an
+`attempt` with status, timing, and failure evidence. Reading it does not send
+another webhook. Responses use `Cache-Control: no-store`.
+
+| Run status | Meaning |
+| --- | --- |
+| `IN_PROGRESS` | Run/event committed, but no final run outcome recorded |
+| `HTTP_ACCEPTED` | One complete bounded HTTP `2xx` response |
+| `FAILED` | Non-`2xx` response or a recorded delivery failure |
+
+With the SAFE demo receiver, the example should produce `HTTP_ACCEPTED`, an
+attempt HTTP status of `204`, and receiver counts of one processed event and
+one welcome notification. These counts are separate consumer evidence:
+`HTTP_ACCEPTED` alone does not verify side effects in any receiver.
+
+A receiver rejection or timeout still returns a created run with `FAILED`;
+it is not confused with an API validation error. Missing endpoints return
+`404`, invalid input or disallowed stored destinations return `400`, and
+missing signing configuration returns `503` before a run is created.
+
+Run/event persistence and attempt writes use short transactions outside HTTP.
+A crash, interruption, or persistence failure can leave `IN_PROGRESS` records,
+possibly alongside a terminal attempt. Inspection never resumes them or
+assumes a timeout means the receiver did nothing. Each new POST creates a
+different run and event; it is not an idempotent retry of the previous POST.
+
 ## Inspect Webhook Endpoints
 
 | Method | Path | Result |
@@ -204,13 +262,14 @@ Application API errors use `application/problem+json` with a stable `code`:
 
 | HTTP status | Codes |
 | --- | --- |
-| `400` | `VALIDATION_FAILED`, `INVALID_JSON`, `DESTINATION_NOT_ALLOWED`, `INVALID_ENDPOINT_ID`, `INVALID_PAGINATION`, `INVALID_PARAMETER`, `INVALID_REQUEST` |
-| `404` | `ENDPOINT_NOT_FOUND`, `ROUTE_NOT_FOUND` |
+| `400` | `VALIDATION_FAILED`, `INVALID_JSON`, `DESTINATION_NOT_ALLOWED`, `INVALID_ENDPOINT_ID`, `INVALID_RUN_ID`, `INVALID_PAGINATION`, `INVALID_PARAMETER`, `INVALID_REQUEST` |
+| `404` | `ENDPOINT_NOT_FOUND`, `RUN_NOT_FOUND`, `ROUTE_NOT_FOUND` |
 | `405` | `METHOD_NOT_ALLOWED` (includes the `Allow` header) |
 | `406` | `NOT_ACCEPTABLE` |
 | `413` | `REQUEST_TOO_LARGE` |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` |
 | `500` | `INTERNAL_ERROR` |
+| `503` | `SIGNING_NOT_CONFIGURED` |
 
 Validation errors include an `errors` array of `{ "field": "name", "message":
 "must not be blank" }` entries. Other errors return an empty array. Responses
@@ -221,7 +280,7 @@ logic rather than parsing the explanatory English text.
 ## Swagger And OpenAPI
 
 With the backend running, open [Swagger UI](http://localhost:8080/swagger-ui.html).
-The [OpenAPI JSON](http://localhost:8080/v3/api-docs) describes the endpoint APIs,
+The [OpenAPI JSON](http://localhost:8080/v3/api-docs) describes the endpoint and test run APIs,
 request limits, pagination, public response fields, and error schemas. Actuator
 endpoints are excluded from this specification.
 
@@ -516,6 +575,12 @@ with an endpoint foreign key, a unique run/event/endpoint/attempt-number
 combination, and constraints on outcomes, status codes, and completion fields.
 It preserves existing endpoints and does not change `V1`.
 
+`V3__create_webhook_test_runs.sql` adds `webhook_test_runs` with the endpoint,
+scenario, lifecycle timestamps/status, event ID, and immutable serialized event
+bytes (at most 16 KiB). Existing endpoints and delivery attempts are preserved;
+`V1` and `V2` remain unchanged. Run inspection joins only the first attempt
+matching that run, event, and endpoint, using one consistent database snapshot.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -523,6 +588,18 @@ With Docker Desktop running, execute from the repository root:
 ```powershell
 .\backend\mvnw.cmd -f backend/pom.xml test
 ```
+
+Happy-path run tests can also be selected explicitly:
+
+```powershell
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
+```
+
+They cover the real registration/run/inspection HTTP flow against PostgreSQL
+and a signature-verifying loopback receiver, unchanged stored/sent bytes,
+concurrent isolated runs, in-progress inspection, failed deliveries, safe API
+errors, live OpenAPI schemas, and upgrades from V2. Controller and service
+tests alone do not require Docker.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the
@@ -614,6 +691,9 @@ memory; Docker and the operating system also need available memory.
 
 The published ports (8080, 8090, and 5432) are bound to loopback only. The database is
 named `hookfault` and persists in the `hookfault-postgres` Docker volume.
+When run directly on the host, the backend and demo receiver also bind to
+`127.0.0.1` by default. Compose overrides their internal listening address,
+but keeps the published host ports on loopback.
 
 The default database password, `hookfault`, is a local development placeholder,
 not a production credential. To override it, create a local `.env` using

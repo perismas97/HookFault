@@ -6,6 +6,9 @@ import com.hookfault.endpoints.InvalidEndpointIdException
 import com.hookfault.endpoints.InvalidEndpointPaginationException
 import com.hookfault.endpoints.WebhookEndpointNotFoundException
 import com.hookfault.http.WebhookDestinationRejectedException
+import com.hookfault.runs.InvalidTestRunIdException
+import com.hookfault.runs.WebhookTestRunNotFoundException
+import com.hookfault.signing.DemoSigningKeyUnavailableException
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.LoggerFactory
 import org.springframework.beans.TypeMismatchException
@@ -29,6 +32,7 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
     @ExceptionHandler(
         WebhookDestinationRejectedException::class, WebhookEndpointNotFoundException::class,
         InvalidEndpointIdException::class, InvalidEndpointPaginationException::class,
+        InvalidTestRunIdException::class, WebhookTestRunNotFoundException::class, DemoSigningKeyUnavailableException::class,
     )
     fun domainError(ex: Exception, request: HttpServletRequest): ResponseEntity<ApiErrorResponse> {
         val problem = when (ex) {
@@ -40,6 +44,15 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
             )
             is InvalidEndpointIdException -> ApiProblems.create(
                 HttpStatus.BAD_REQUEST, "INVALID_ENDPOINT_ID", "Use an endpoint ID in canonical UUID format.", request.requestURI,
+            )
+            is InvalidTestRunIdException -> ApiProblems.create(
+                HttpStatus.BAD_REQUEST, "INVALID_RUN_ID", "Use a run ID in canonical UUID format.", request.requestURI,
+            )
+            is WebhookTestRunNotFoundException -> ApiProblems.create(
+                HttpStatus.NOT_FOUND, "RUN_NOT_FOUND", "No webhook test run exists with this ID.", request.requestURI,
+            )
+            is DemoSigningKeyUnavailableException -> ApiProblems.create(
+                HttpStatus.SERVICE_UNAVAILABLE, "SIGNING_NOT_CONFIGURED", "Configure the local demo signing key before executing runs.", request.requestURI,
             )
             else -> ApiProblems.create(
                 HttpStatus.BAD_REQUEST, "INVALID_PAGINATION", "Use limit between 1 and 100 and a non-negative offset.", request.requestURI,
@@ -55,7 +68,7 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
         val status = HttpStatus.valueOf(statusCode.value())
         val (code, detail) = when {
             ex is MethodArgumentNotValidException -> "VALIDATION_FAILED" to "One or more fields are invalid."
-            ex is HttpMessageNotReadableException -> "INVALID_JSON" to "Provide a JSON object with string fields 'name' and 'url'."
+            ex is HttpMessageNotReadableException -> "INVALID_JSON" to "Provide a JSON object with the required fields and value types."
             ex is TypeMismatchException -> "INVALID_PARAMETER" to "Use valid numeric limit and offset values."
             status.value() == 404 -> "ROUTE_NOT_FOUND" to "No API route matches this path."
             status.value() == 405 -> "METHOD_NOT_ALLOWED" to "This HTTP method is not supported for this route."
@@ -78,11 +91,12 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
     }
 
     private fun fieldErrors(ex: MethodArgumentNotValidException): List<ApiFieldError> =
-        ex.bindingResult.fieldErrors.filter { it.field in setOf("name", "url") }.map { error ->
+        ex.bindingResult.fieldErrors.filter { it.field in setOf("name", "url", "endpointId") }.map { error ->
             val message = when (error.code) {
                 "NotBlank" -> "must not be blank"
                 "Size" -> "must be at most ${if (error.field == "name") ENDPOINT_NAME_MAX_LENGTH else ENDPOINT_URL_MAX_LENGTH} characters"
                 "ValidWebhookUrl" -> "must be an absolute HTTP(S) URL without credentials or a fragment"
+                "Pattern" -> "must be a canonical UUID"
                 else -> "is invalid"
             }
             ApiFieldError(error.field, message)
