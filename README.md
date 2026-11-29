@@ -8,7 +8,8 @@ events, invalid signatures, and temporary delivery failures.
 ## Status
 
 The current version supports webhook endpoint registration and paginated
-inspection, synchronous happy-path test runs, a local destination allowlist,
+inspection, synchronous happy-path and duplicate-delivery test runs, a local
+destination allowlist,
 consistent API errors, Swagger UI, bounded signed HTTP delivery with persisted
 attempts, a versioned event model, and a PostgreSQL schema managed by Flyway.
 A standalone demo receiver verifies signatures and timestamps,
@@ -180,22 +181,25 @@ The Docker hostname in the registered URL lets the backend contact the receiver
 container. If both applications run directly on the host, use
 `http://127.0.0.1:8090/webhooks` instead and configure their shared key file.
 
-`POST /api/v1/test-runs` accepts only a registered `endpointId`. It generates
-one fictional `demo.user.created` event, persists its exact UTF-8 bytes, signs
-them with the configured key, sends one bounded request, and records the
-attempt and run result. No arbitrary payload, URL, or scenario fields are
-accepted. The call is synchronous and does not retry.
+`POST /api/v1/test-runs` accepts a registered `endpointId` and an optional
+`scenario`, defaulting to `HAPPY_PATH`. It generates one fictional
+`demo.user.created` event, persists its exact UTF-8 bytes, signs them with the
+configured key, sends the scenario's bounded requests, and records each
+attempt and the run result. No arbitrary payload, URL, or repetition count is
+accepted. The call is synchronous and does not automatically retry.
 
 The response is `201 Created` with a relative `Location` pointing to
 `GET /api/v1/test-runs/{id}`. It contains `id`, `endpointId`, `scenario`,
-`status`, creation/completion timestamps, the fictional `event`, and an
-`attempt` with status, timing, and failure evidence. Reading it does not send
-another webhook. Responses use `Cache-Control: no-store`.
+`status`, creation/completion timestamps, the fictional `event`, a
+`plannedDeliveries` count, and an ordered `attempts` array with status, timing,
+and failure evidence for each delivery. `attempt` remains an alias for attempt
+number one. Reading it does not send another webhook. Responses use
+`Cache-Control: no-store`.
 
 | Run status | Meaning |
 | --- | --- |
 | `IN_PROGRESS` | Run/event committed, but no final run outcome recorded |
-| `HTTP_ACCEPTED` | One complete bounded HTTP `2xx` response |
+| `HTTP_ACCEPTED` | Every planned delivery returned a complete bounded HTTP `2xx` response |
 | `FAILED` | Non-`2xx` response or a recorded delivery failure |
 
 With the SAFE demo receiver, the example should produce `HTTP_ACCEPTED`, an
@@ -213,6 +217,45 @@ A crash, interruption, or persistence failure can leave `IN_PROGRESS` records,
 possibly alongside a terminal attempt. Inspection never resumes them or
 assumes a timeout means the receiver did nothing. Each new POST creates a
 different run and event; it is not an idempotent retry of the previous POST.
+
+## Duplicate Delivery
+
+Use the same registered endpoint to deliver one event three times:
+
+```powershell
+$duplicate = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+    endpointId = $endpoint.id
+    scenario = "DUPLICATE_DELIVERY"
+} | ConvertTo-Json)
+
+$duplicate.attempts | Format-Table attemptNumber, outcome, httpStatus, durationMs
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$($duplicate.id)"
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($duplicate.id)"
+```
+
+`DUPLICATE_DELIVERY` makes exactly three sequential, bounded delivery attempts.
+All three use the same run ID, event ID, user ID, and serialized JSON bytes.
+Each send is signed for its send time and has a distinct attempt ID and
+`attemptNumber` (`1`, `2`, `3`). No new event is generated between deliveries.
+
+The run stores `plannedDeliveries: 3`. Both POST and GET return its planned
+attempts in number order; while a run is unfinished, the list may be empty or
+partial. Existing `HAPPY_PATH` requests still send once, and `attempt` continues
+to expose attempt number one for both scenarios.
+
+With the SAFE demo receiver, expect three `204` attempt responses but only
+one processed event and one welcome notification for this run. The receiver's
+counts, not three HTTP successes alone, are the evidence of idempotency.
+
+These are planned duplicates, not failure-triggered retries. A non-`2xx`
+response or recorded transport failure does not add requests or skip the
+remaining planned duplicates; it makes the final run `FAILED`, even if a later
+delivery succeeds. Persistence errors and unexpected execution interruptions
+stop the sequence and may leave the run `IN_PROGRESS`; GET never resumes it.
+
+Only the exact strings `HAPPY_PATH` and `DUPLICATE_DELIVERY` are accepted.
+Unknown names, numbers, objects, arrays, and explicit `null` return `400` before
+execution. There is no request field for increasing the fixed delivery counts.
 
 ## Inspect Webhook Endpoints
 
@@ -578,8 +621,14 @@ It preserves existing endpoints and does not change `V1`.
 `V3__create_webhook_test_runs.sql` adds `webhook_test_runs` with the endpoint,
 scenario, lifecycle timestamps/status, event ID, and immutable serialized event
 bytes (at most 16 KiB). Existing endpoints and delivery attempts are preserved;
-`V1` and `V2` remain unchanged. Run inspection joins only the first attempt
-matching that run, event, and endpoint, using one consistent database snapshot.
+`V1` and `V2` remain unchanged.
+
+`V4__add_duplicate_delivery_scenario.sql` adds `DUPLICATE_DELIVERY` and a
+persisted `planned_deliveries` count constrained to the scenario's fixed count
+(one or three). Existing happy-path runs keep their event bytes and default to
+one planned delivery; earlier migration files are unchanged. Inspection reads
+all planned attempts matching the run, event, and endpoint in one consistent
+database snapshot and excludes attempt numbers outside the run's plan.
 
 ## Tests
 
@@ -589,17 +638,20 @@ With Docker Desktop running, execute from the repository root:
 .\backend\mvnw.cmd -f backend/pom.xml test
 ```
 
-Happy-path run tests can also be selected explicitly:
+Run and scenario tests can also be selected explicitly:
 
 ```powershell
-.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
 ```
 
 They cover the real registration/run/inspection HTTP flow against PostgreSQL
 and a signature-verifying loopback receiver, unchanged stored/sent bytes,
 concurrent isolated runs, in-progress inspection, failed deliveries, safe API
-errors, live OpenAPI schemas, and upgrades from V2. Controller and service
-tests alone do not require Docker.
+errors, live OpenAPI schemas, and upgrades from V2/V3. Duplicate tests check
+identical signed event bodies, three distinct ordered attempt records, partial
+inspection, mixed HTTP outcomes, strict scenario validation, and isolation
+between concurrent happy-path and duplicate runs. Controller and service tests
+alone do not require Docker.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

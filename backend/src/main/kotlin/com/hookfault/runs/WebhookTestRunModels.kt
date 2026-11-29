@@ -1,6 +1,7 @@
 package com.hookfault.runs
 
 import com.fasterxml.jackson.annotation.JsonAnySetter
+import com.fasterxml.jackson.annotation.JsonCreator
 import com.hookfault.delivery.WebhookAttemptFailure
 import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.events.WebhookEventEnvelope
@@ -18,11 +19,28 @@ data class ExecuteWebhookTestRunRequest(
     @field:Pattern(regexp = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     @field:Schema(description = "Registered local endpoint UUID.", format = "uuid")
     val endpointId: String,
+    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event three times.", defaultValue = "HAPPY_PATH")
+    val scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH,
 ) {
     @JsonAnySetter
     @Suppress("UNUSED_PARAMETER")
     fun rejectUnexpectedField(name: String, value: JsonNode?) {
         throw IllegalArgumentException("Unexpected test run field")
+    }
+}
+
+enum class WebhookTestScenario(val plannedDeliveries: Int) {
+    HAPPY_PATH(1),
+    DUPLICATE_DELIVERY(3);
+
+    companion object {
+        @JvmStatic
+        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+        fun fromJson(value: JsonNode): WebhookTestScenario {
+            require(value.isTextual) { "Scenario must be a supported string" }
+            return entries.firstOrNull { it.name == value.asString() }
+                ?: throw IllegalArgumentException("Unsupported scenario")
+        }
     }
 }
 
@@ -52,5 +70,8 @@ data class WebhookTestRunResponse(
     val createdAt: Instant,
     val completedAt: Instant?,
     val event: WebhookEventEnvelope,
+    @field:Schema(description = "Attempt number one, retained for compatibility. Use attempts for all planned deliveries.")
     val attempt: TestRunAttemptResponse?,
+    val plannedDeliveries: Int = 1,
+    val attempts: List<TestRunAttemptResponse> = listOfNotNull(attempt),
 )

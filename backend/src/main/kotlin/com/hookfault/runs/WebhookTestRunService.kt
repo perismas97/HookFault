@@ -25,15 +25,19 @@ class WebhookTestRunService(
 ) {
     @Transactional(propagation = Propagation.NEVER)
     @Throws(InterruptedException::class)
-    fun execute(endpointId: UUID): WebhookTestRunResponse {
+    fun execute(endpointId: UUID, scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH): WebhookTestRunResponse {
         val endpoint = endpoints.get(endpointId)
         destinations.requireAllowed(endpoint.url)
         val id = UUID.randomUUID()
         val event = serializer.serialize(events.userCreated(id, UUID.randomUUID()))
-        val signed = signer.sign(event, Instant.now())
-        runs.create(id, endpoint.id, event)
-        val attempt = delivery.deliver(endpoint.id, signed, 1)
-        val accepted = attempt.outcome == WebhookAttemptOutcome.HTTP_RESPONSE && attempt.httpStatus in 200..299
+        val firstSigned = signer.sign(event, Instant.now())
+        runs.create(id, endpoint.id, event, scenario)
+        var accepted = true
+        for (number in 1..scenario.plannedDeliveries) {
+            val signed = if (number == 1) firstSigned else signer.sign(event, Instant.now())
+            val attempt = delivery.deliver(endpoint.id, signed, number)
+            if (attempt.outcome != WebhookAttemptOutcome.HTTP_RESPONSE || attempt.httpStatus !in 200..299) accepted = false
+        }
         runs.finish(id, if (accepted) WebhookTestRunStatus.HTTP_ACCEPTED else WebhookTestRunStatus.FAILED)
         return get(id)
     }

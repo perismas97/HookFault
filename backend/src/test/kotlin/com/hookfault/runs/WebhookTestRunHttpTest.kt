@@ -33,6 +33,7 @@ import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -52,6 +53,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
         private val keyFile = Files.write(directory.resolve("test-key"), testKey)
         private val handlers = ConcurrentHashMap<String, HttpHandler>()
         private val bodies = ConcurrentHashMap<String, ByteArray>()
+        private val bodyHistory = ConcurrentHashMap<String, CopyOnWriteArrayList<ByteArray>>()
         private val counts = ConcurrentHashMap<String, AtomicInteger>()
         private val executor = Executors.newVirtualThreadPerTaskExecutor()
         private val receiver by lazy {
@@ -63,6 +65,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
                             val path = it.requestURI.path
                             val body = it.requestBody.readAllBytes()
                             bodies[path] = body
+                            bodyHistory.computeIfAbsent(path) { CopyOnWriteArrayList() }.add(body)
                             counts.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
                             val mac = Mac.getInstance("HmacSHA256")
                             mac.init(SecretKeySpec(testKey, "HmacSHA256"))
@@ -113,7 +116,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
             jdbc.update("delete from webhook_test_runs where endpoint_id = ?", it)
             jdbc.update("delete from webhook_endpoints where id = ?", it)
         }
-        paths.forEach { handlers.remove(it); bodies.remove(it); counts.remove(it) }
+        paths.forEach { handlers.remove(it); bodies.remove(it); bodyHistory.remove(it); counts.remove(it) }
     }
 
     @Test
@@ -131,6 +134,9 @@ class WebhookTestRunHttpTest @Autowired constructor(
         assertThat(run.path("event").path("type").asString()).isEqualTo("demo.user.created")
         assertThat(run.path("attempt").path("httpStatus").asInt()).isEqualTo(204)
         assertThat(run.path("attempt").path("attemptNumber").asInt()).isEqualTo(1)
+        assertThat(run.path("plannedDeliveries").asInt()).isEqualTo(1)
+        assertThat(run.path("attempts").size()).isEqualTo(1)
+        assertThat(run.path("attempts").first()).isEqualTo(run.path("attempt"))
         val path = paths.single()
         assertThat(jdbc.queryForObject("select event_body from webhook_test_runs where id = ?", ByteArray::class.java, id))
             .isEqualTo(bodies[path])
@@ -142,6 +148,99 @@ class WebhookTestRunHttpTest @Autowired constructor(
         }
         assertThat(counts[path]?.get()).isEqualTo(1)
         assertThat(response.body()).doesNotContain("X-HookFault", "private-query-marker", "event_body", "secret")
+    }
+
+    @Test
+    fun duplicateScenarioSendsIdenticalSignedBytesAndPersistsThreeDistinctAttempts() {
+        val endpoint = register { it.sendResponseHeaders(204, -1) }
+        val response = execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY)
+        assertThat(response.statusCode()).isEqualTo(201)
+        val run = mapper.readTree(response.body())
+        val id = UUID.fromString(run.path("id").asString())
+        assertThat(run.path("scenario").asString()).isEqualTo("DUPLICATE_DELIVERY")
+        assertThat(run.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+        assertThat(run.path("plannedDeliveries").asInt()).isEqualTo(3)
+        val attempts = run.path("attempts").values().toList()
+        assertThat(attempts.map { it.path("attemptNumber").asInt() }).containsExactly(1, 2, 3)
+        assertThat(attempts.map { it.path("id").asString() }.toSet()).hasSize(3)
+        assertThat(attempts.map { it.path("httpStatus").asInt() }).containsOnly(204)
+        assertThat(run.path("attempt")).isEqualTo(attempts.first())
+        val stored = jdbc.queryForObject("select event_body from webhook_test_runs where id = ?", ByteArray::class.java, id)!!
+        val received = checkNotNull(bodyHistory[paths.single()])
+        assertThat(received).hasSize(3)
+        received.forEach {
+            assertThat(it).isEqualTo(stored)
+            assertThat(mapper.readTree(it)).isEqualTo(run.path("event"))
+        }
+        assertThat(jdbc.queryForObject("select count(*) from webhook_delivery_attempts where run_id = ?", Long::class.java, id)).isEqualTo(3)
+        repeat(3) { assertThat(mapper.readTree(get("/api/v1/test-runs/$id").body())).isEqualTo(run) }
+        assertThat(counts[paths.single()]?.get()).isEqualTo(3)
+    }
+
+    @Test
+    fun duplicateScenarioDoesNotHideAFailedMiddleDeliveryOrAddExtraRequests() {
+        val endpoint = register {
+            it.sendResponseHeaders(if (counts[it.requestURI.path]?.get() == 2) 500 else 204, -1)
+        }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY).body())
+        assertThat(run.path("status").asString()).isEqualTo("FAILED")
+        assertThat(run.path("attempts").values().map { it.path("httpStatus").asInt() }).containsExactly(204, 500, 204)
+        assertThat(run.path("attempts").values().map { it.path("outcome").asString() }).containsOnly("HTTP_RESPONSE")
+        assertThat(counts[paths.single()]?.get()).isEqualTo(3)
+    }
+
+    @Test
+    fun exposesCompletedAndInProgressDuplicatesWithoutPrematureRunSuccess() {
+        val receivedSecond = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val endpoint = register {
+            if (counts[it.requestURI.path]?.get() == 2) {
+                receivedSecond.countDown()
+                release.await(15, TimeUnit.SECONDS)
+            }
+            it.sendResponseHeaders(204, -1)
+        }
+        val future = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY), HttpResponse.BodyHandlers.ofString())
+        try {
+            assertThat(receivedSecond.await(5, TimeUnit.SECONDS)).isTrue()
+            val id = jdbc.queryForObject("select id from webhook_test_runs where endpoint_id = ?", UUID::class.java, endpoint)!!
+            val pending = mapper.readTree(get("/api/v1/test-runs/$id").body())
+            assertThat(pending.path("status").asString()).isEqualTo("IN_PROGRESS")
+            assertThat(pending.path("plannedDeliveries").asInt()).isEqualTo(3)
+            assertThat(pending.path("attempts").size()).isEqualTo(2)
+            assertThat(pending.path("attempts").values().map { it.path("outcome").asString() })
+                .containsExactly("HTTP_RESPONSE", "IN_PROGRESS")
+            assertThat(pending.path("attempt").path("httpStatus").asInt()).isEqualTo(204)
+            release.countDown()
+            val completed = mapper.readTree(future.get(10, TimeUnit.SECONDS).body())
+            assertThat(completed.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+            assertThat(completed.path("attempts").size()).isEqualTo(3)
+        } finally {
+            release.countDown()
+            future.get(20, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun concurrentHappyAndDuplicateRunsKeepTheirOwnEventsAndAttempts() {
+        val endpoint = register { it.sendResponseHeaders(204, -1) }
+        val happyFuture = client.sendAsync(executeRequest(endpoint), HttpResponse.BodyHandlers.ofString())
+        val duplicateFuture = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY), HttpResponse.BodyHandlers.ofString())
+        val happy = mapper.readTree(happyFuture.get(10, TimeUnit.SECONDS).body())
+        val duplicate = mapper.readTree(duplicateFuture.get(10, TimeUnit.SECONDS).body())
+        assertThat(happy.path("id")).isNotEqualTo(duplicate.path("id"))
+        assertThat(happy.path("event").path("id")).isNotEqualTo(duplicate.path("event").path("id"))
+        for ((run, planned) in listOf(happy to 1, duplicate to 3)) {
+            assertThat(run.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+            assertThat(run.path("attempts").size()).isEqualTo(planned)
+            assertThat(run.path("plannedDeliveries").asInt()).isEqualTo(planned)
+            val matching = checkNotNull(bodyHistory[paths.single()]).count {
+                mapper.readTree(it).path("runId").asString() == run.path("id").asString()
+            }
+            assertThat(matching).isEqualTo(planned)
+            assertThat(mapper.readTree(get("/api/v1/test-runs/${run.path("id").asString()}").body())).isEqualTo(run)
+        }
+        assertThat(counts[paths.single()]?.get()).isEqualTo(4)
     }
 
     @ParameterizedTest
@@ -242,11 +341,15 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val responses = paths.path("/api/v1/test-runs").path("post").path("responses")
         for (code in listOf("201", "400", "404", "413", "415", "500", "503")) assertThat(responses.has(code)).isTrue()
         val schemas = doc.path("components").path("schemas")
-        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(8)
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(10)
         assertThat(schemas.path("TestRunAttemptResponse").path("properties").size()).isEqualTo(8)
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("endpointId").path("format").asString()).isEqualTo("uuid")
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("additionalProperties").isBoolean).isTrue()
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("additionalProperties").asBoolean()).isFalse()
+        val scenarioProperty = schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("scenario")
+        val scenarioRef = scenarioProperty.path("\$ref").asString()
+        val scenarioSchema = if (scenarioRef.isEmpty()) scenarioProperty else schemas.path(scenarioRef.substringAfterLast('/'))
+        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY")
     }
 
     private fun register(handler: HttpHandler): UUID {
@@ -261,11 +364,13 @@ class WebhookTestRunHttpTest @Autowired constructor(
         return UUID.fromString(mapper.readTree(response.body()).path("id").asString()).also { endpointIds.add(it) }
     }
 
-    private fun executeRequest(endpoint: UUID) = HttpRequest.newBuilder(URI("http://127.0.0.1:$port/api/v1/test-runs"))
-        .header("Content-Type", "application/json").timeout(Duration.ofSeconds(15))
-        .POST(HttpRequest.BodyPublishers.ofString("""{"endpointId":"$endpoint"}""")).build()
+    private fun executeRequest(endpoint: UUID, scenario: WebhookTestScenario? = null) = HttpRequest.newBuilder(URI("http://127.0.0.1:$port/api/v1/test-runs"))
+        .header("Content-Type", "application/json").timeout(Duration.ofSeconds(25))
+        .POST(HttpRequest.BodyPublishers.ofString(if (scenario == null) """{"endpointId":"$endpoint"}"""
+            else """{"endpointId":"$endpoint","scenario":"${scenario.name}"}""")).build()
 
-    private fun execute(endpoint: UUID): HttpResponse<String> = client.send(executeRequest(endpoint), HttpResponse.BodyHandlers.ofString())
+    private fun execute(endpoint: UUID, scenario: WebhookTestScenario? = null): HttpResponse<String> =
+        client.send(executeRequest(endpoint, scenario), HttpResponse.BodyHandlers.ofString())
 
     private fun get(path: String): HttpResponse<String> = client.send(
         HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path")).timeout(Duration.ofSeconds(10)).GET().build(), HttpResponse.BodyHandlers.ofString(),

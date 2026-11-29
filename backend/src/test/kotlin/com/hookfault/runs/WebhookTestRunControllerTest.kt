@@ -56,8 +56,10 @@ class WebhookTestRunControllerTest {
         assertThat(result.response.getHeader("Location")).isEqualTo("$path/$id")
         assertThat(result.response.getHeader("Cache-Control")).isEqualTo("no-store")
         val body = mapper.readTree(result.response.contentAsString)
-        assertThat(body.size()).isEqualTo(8)
+        assertThat(body.size()).isEqualTo(10)
         assertThat(body.path("attempt").size()).isEqualTo(8)
+        assertThat(body.path("attempts").size()).isEqualTo(1)
+        assertThat(body.path("plannedDeliveries").asInt()).isEqualTo(1)
         assertThat(body.path("id").asString()).isEqualTo(id.toString())
         assertThat(body.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
         assertThat(result.response.contentAsString).doesNotContain("signature", "secret", "event_body")
@@ -93,12 +95,37 @@ class WebhookTestRunControllerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["url", "payload", "scenario"])
+    @ValueSource(strings = ["url", "payload", "repeatCount", "plannedDeliveries"])
     fun rejectsUnsupportedFieldsInsteadOfSilentlyRunningAnotherScenario(field: String) {
         val body = mapper.writeValueAsString(mapOf("endpointId" to endpoint.toString(), field to "do-not-expose"))
         val result = mvc.perform(post(path).contentType("application/json").content(body)).andReturn()
         problem(result, 400, "INVALID_JSON")
         assertThat(result.response.contentAsString).doesNotContain("do-not-expose")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @Test
+    fun acceptsTheDuplicateScenarioAndExposesAllItsAttempts() {
+        val attempts = (1..3).map { checkNotNull(run.attempt).copy(id = UUID.randomUUID(), attemptNumber = it) }
+        val duplicate = run.copy(scenario = "DUPLICATE_DELIVERY", plannedDeliveries = 3, attempt = attempts.first(), attempts = attempts)
+        Mockito.`when`(service.execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY)).thenReturn(duplicate)
+        val result = mvc.perform(post(path).contentType("application/json")
+            .content("""{"endpointId":"$endpoint","scenario":"DUPLICATE_DELIVERY"}""")).andReturn()
+        assertThat(result.response.status).isEqualTo(201)
+        val body = mapper.readTree(result.response.contentAsString)
+        assertThat(body.path("scenario").asString()).isEqualTo("DUPLICATE_DELIVERY")
+        assertThat(body.path("plannedDeliveries").asInt()).isEqualTo(3)
+        assertThat(body.path("attempts").size()).isEqualTo(3)
+        assertThat(body.path("attempt")).isEqualTo(body.path("attempts").first())
+        Mockito.verify(service).execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["\"UNKNOWN\"", "\"DUPLICATE\"", "\"duplicate_delivery\"", "\"\"", "0", "1", "true", "null", "{}", "[]"])
+    fun rejectsUnsupportedOrNonStringScenariosBeforeExecution(scenario: String) {
+        val result = mvc.perform(post(path).contentType("application/json")
+            .content("""{"endpointId":"$endpoint","scenario":$scenario}""")).andReturn()
+        problem(result, 400, "INVALID_JSON")
         Mockito.verifyNoInteractions(service)
     }
 

@@ -24,7 +24,7 @@ import java.util.UUID
 
 @RestController
 @RequestMapping("/api/v1/test-runs", produces = [MediaType.APPLICATION_JSON_VALUE])
-@Tag(name = "Test runs", description = "Execute and inspect single-event happy-path webhook runs.")
+@Tag(name = "Test runs", description = "Execute and inspect bounded single-event webhook scenarios.")
 @ApiResponses(
     ApiResponse(responseCode = "400", description = "Invalid input, run ID, or disallowed stored destination.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
     ApiResponse(responseCode = "404", description = "Endpoint or run does not exist.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
@@ -35,12 +35,12 @@ import java.util.UUID
 )
 class WebhookTestRunController(private val service: WebhookTestRunService) {
     @PostMapping(consumes = [MediaType.APPLICATION_JSON_VALUE])
-    @Operation(summary = "Execute a happy-path test run", description = "Synchronously creates one fictional event and makes one bounded signed delivery. HTTP_ACCEPTED means a complete 2xx response, not verified consumer side effects. A receiver failure is recorded in the created run, not returned as an API error.")
+    @Operation(summary = "Execute a webhook test run", description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event bytes three times, sequentially. Each delivery has a separate attempt. HTTP_ACCEPTED requires complete 2xx responses for every planned delivery, not verified consumer side effects. No automatic retries.")
     @ApiResponse(responseCode = "201", description = "Run created, including runs whose delivery failed.", headers = [Header(name = "Location", description = "Relative URL for this run.", schema = Schema(type = "string"))])
     @ApiResponse(responseCode = "415", description = "Send application/json.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
     @ApiResponse(responseCode = "503", description = "No demo signing key configured.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
     fun execute(@Valid @RequestBody request: ExecuteWebhookTestRunRequest): ResponseEntity<WebhookTestRunResponse> {
-        val run = service.execute(UUID.fromString(request.endpointId))
+        val run = service.execute(UUID.fromString(request.endpointId), request.scenario)
         return ResponseEntity.created(URI("/api/v1/test-runs/${run.id}")).cacheControl(CacheControl.noStore()).body(run)
     }
 
