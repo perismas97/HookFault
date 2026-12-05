@@ -8,12 +8,12 @@ events, invalid signatures, and temporary delivery failures.
 ## Status
 
 The current version supports webhook endpoint registration and paginated
-inspection, synchronous happy-path and duplicate-delivery test runs, a local
-destination allowlist,
-consistent API errors, Swagger UI, bounded signed HTTP delivery with persisted
-attempts, a versioned event model, and a PostgreSQL schema managed by Flyway.
-A standalone demo receiver verifies signatures and timestamps,
-processes duplicate events idempotently, and exposes run-scoped inspection/reset.
+inspection, synchronous happy-path, duplicate-delivery, and invalid-signature
+runs, a local destination allowlist, consistent API errors, Swagger UI, bounded
+signed HTTP delivery with persisted attempts, a versioned event model, and a
+PostgreSQL schema managed by Flyway. A standalone demo receiver verifies
+signatures and timestamps, processes duplicate events idempotently, and exposes
+run-scoped inspection/reset.
 
 ## Stack
 
@@ -195,6 +195,8 @@ The response is `201 Created` with a relative `Location` pointing to
 and failure evidence for each delivery. `attempt` remains an alias for attempt
 number one. Reading it does not send another webhook. Responses use
 `Cache-Control: no-store`.
+`signatureReaction` describes HTTP evidence for `INVALID_SIGNATURE` and is
+`null` for the other scenarios.
 
 | Run status | Meaning |
 | --- | --- |
@@ -253,9 +255,61 @@ remaining planned duplicates; it makes the final run `FAILED`, even if a later
 delivery succeeds. Persistence errors and unexpected execution interruptions
 stop the sequence and may leave the run `IN_PROGRESS`; GET never resumes it.
 
-Only the exact strings `HAPPY_PATH` and `DUPLICATE_DELIVERY` are accepted.
+Only the exact strings `HAPPY_PATH`, `DUPLICATE_DELIVERY`, and
+`INVALID_SIGNATURE` are accepted.
 Unknown names, numbers, objects, arrays, and explicit `null` return `400` before
 execution. There is no request field for increasing the fixed delivery counts.
+
+## Invalid Signature
+
+After confirming a happy-path run works with the shared demo key, send one
+event with an intentionally corrupted signature:
+
+```powershell
+$invalid = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+    endpointId = $endpoint.id
+    scenario = "INVALID_SIGNATURE"
+} | ConvertTo-Json)
+
+$invalid | Select-Object id, status, signatureReaction
+$invalid.attempts | Format-Table attemptNumber, outcome, httpStatus, failureReason, durationMs
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$($invalid.id)"
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($invalid.id)"
+```
+
+`INVALID_SIGNATURE` makes exactly one bounded delivery. It changes one hex
+digit of a correctly generated HMAC while preserving the `v1=` header format,
+the signed timestamp, and the original JSON bytes. A configured development
+key is still required. Normal signing and receiver verification are unchanged.
+Signing headers, keys, and receiver response bodies are not returned or stored
+in the run/attempt records.
+
+With the SAFE receiver, expect a created run (`201`) whose delivery `status`
+is `FAILED`, with one complete HTTP `401` attempt and
+`signatureReaction: REJECTED_WITH_401`. Receiver counts should both be zero:
+no processed event and no welcome notification. Here `FAILED` means the
+delivery was not accepted; the `401` is the expected response to this scenario.
+
+| `signatureReaction` | Recorded evidence |
+| --- | --- |
+| `PENDING` | No completed attempt yet |
+| `REJECTED_WITH_401` | A complete bounded HTTP `401` response |
+| `ACCEPTED_WITH_2XX` | A complete bounded HTTP `2xx` response despite the corrupted signature |
+| `OTHER_HTTP_RESPONSE` | Another complete response, such as `403`, `404`, `500`, or `503` |
+| `DELIVERY_FAILURE` | Timeout, connection failure, oversized/incomplete body, or another recorded execution failure |
+
+These observations are derived from persisted attempt evidence on both POST
+and GET; they are not a security pass/fail verdict. An HTTP `401` alone does
+not establish why a receiver rejected a request or prove that it had no side
+effects. Compare a working happy-path control and inspect the receiver state.
+A timeout or unavailable receiver is never reported as a confirmed rejection.
+Even observed `401` headers remain `DELIVERY_FAILURE` if the response could
+not be read within the byte/time limits.
+
+Run `HTTP_ACCEPTED` continues to mean successful HTTP delivery, not a passed
+security test. For this scenario, accepting the corrupted signature is an
+unexpected result worth investigating. The scenario never adds automatic
+retries, bypasses the destination policy, or disables receiver verification.
 
 ## Inspect Webhook Endpoints
 
@@ -630,6 +684,11 @@ one planned delivery; earlier migration files are unchanged. Inspection reads
 all planned attempts matching the run, event, and endpoint in one consistent
 database snapshot and excludes attempt numbers outside the run's plan.
 
+`V5__add_invalid_signature_scenario.sql` permits `INVALID_SIGNATURE` with
+exactly one planned delivery. It changes only scenario/count constraints and
+preserves existing happy-path and duplicate runs. Earlier migrations remain
+unchanged. No signatures or derived reaction fields are added to the tables.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -641,7 +700,7 @@ With Docker Desktop running, execute from the repository root:
 Run and scenario tests can also be selected explicitly:
 
 ```powershell
-.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,InvalidSignatureScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
 ```
 
 They cover the real registration/run/inspection HTTP flow against PostgreSQL
@@ -650,8 +709,11 @@ concurrent isolated runs, in-progress inspection, failed deliveries, safe API
 errors, live OpenAPI schemas, and upgrades from V2/V3. Duplicate tests check
 identical signed event bodies, three distinct ordered attempt records, partial
 inspection, mixed HTTP outcomes, strict scenario validation, and isolation
-between concurrent happy-path and duplicate runs. Controller and service tests
-alone do not require Docker.
+between concurrent runs. Invalid-signature tests verify a well-formed but
+incorrect HMAC with unchanged JSON/timestamp, explicit rejection, unexpected
+acceptance, other responses, timeouts, unavailable receivers, incomplete
+responses, and V4 upgrades. Controller and service tests alone do not require
+Docker.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

@@ -115,6 +115,8 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
         "planned_deliveries = 0", "planned_deliveries = 3", "planned_deliveries = 999999",
         "scenario = 'DUPLICATE_DELIVERY'", "scenario = 'DUPLICATE_DELIVERY', planned_deliveries = 2",
         "planned_deliveries = NULL",
+        "scenario = 'INVALID_SIGNATURE', planned_deliveries = 2",
+        "scenario = 'INVALID_SIGNATURE', planned_deliveries = 3",
     ])
     @Transactional
     fun databaseRejectsInvalidLifecycleAndEventRecords(assignment: String) {
@@ -157,7 +159,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
                 attempt, endpoint, UUID.randomUUID(), UUID.randomUUID())
             val before = jdbc.queryForMap("select * from $schema.webhook_delivery_attempts where id = ?", attempt)
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(2)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForMap("select * from $schema.webhook_delivery_attempts where id = ?", attempt)).isEqualTo(before)
             assertThat(jdbc.queryForObject("select count(*) from $schema.webhook_endpoints where id = ?", Long::class.java, endpoint)).isEqualTo(1)
@@ -184,7 +186,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
             jdbc.update("update $schema.webhook_test_runs set status = 'HTTP_ACCEPTED', completed_at = CURRENT_TIMESTAMP where id = ?", id)
             val before = jdbc.queryForMap("select id, endpoint_id, scenario, status, created_at, completed_at, event_id from $schema.webhook_test_runs where id = ?", id)
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(1)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(2)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForMap("select id, endpoint_id, scenario, status, created_at, completed_at, event_id from $schema.webhook_test_runs where id = ?", id)).isEqualTo(before)
             assertThat(jdbc.queryForObject("select planned_deliveries from $schema.webhook_test_runs where id = ?", Int::class.java, id)).isEqualTo(1)
@@ -192,6 +194,66 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
             assertThat(upgrade.migrate().migrationsExecuted).isZero()
         } finally {
             check(schema.matches(Regex("duplicate_upgrade_[0-9a-f]{32}")))
+            jdbc.execute("drop schema if exists $schema cascade")
+        }
+    }
+
+    @Test
+    @Transactional
+    fun reconstructsTheInvalidSignatureObservationFromPersistedHttpEvidence() {
+        val id = UUID.randomUUID()
+        val endpoint = endpoint()
+        val event = serializer.serialize(events.userCreated(id, UUID.randomUUID()))
+        runs.create(id, endpoint, event, WebhookTestScenario.INVALID_SIGNATURE)
+        assertThat(runs.findById(id)?.signatureReaction).isEqualTo(InvalidSignatureReaction.PENDING)
+        val attempt = attempts.start(UUID.randomUUID(), endpoint, id, event.envelope.id, 1)
+        attempts.complete(attempt.id, 10, 401, null)
+        runs.finish(id, WebhookTestRunStatus.FAILED)
+        val result = checkNotNull(runs.findById(id))
+        assertThat(result.scenario).isEqualTo("INVALID_SIGNATURE")
+        assertThat(result.plannedDeliveries).isEqualTo(1)
+        assertThat(result.signatureReaction).isEqualTo(InvalidSignatureReaction.REJECTED_WITH_401)
+        assertThat(result.attempts).hasSize(1)
+        assertThat(result.attempt?.httpStatus).isEqualTo(401)
+        assertThat(jdbc.queryForMap("select * from webhook_test_runs where id = ?", id).keys)
+            .doesNotContain("signature", "signature_reaction", "signing_key")
+    }
+
+    @Test
+    fun upgradesV4WithoutChangingExistingHappyOrDuplicateRuns() {
+        val schema = "signature_upgrade_" + UUID.randomUUID().toString().replace("-", "")
+        val dataSource = checkNotNull(jdbc.dataSource)
+        val endpoint = UUID.randomUUID()
+        val fixtures = listOf(WebhookTestScenario.HAPPY_PATH, WebhookTestScenario.DUPLICATE_DELIVERY).associateWith {
+            val id = UUID.randomUUID()
+            serializer.serialize(events.userCreated(id, UUID.randomUUID()))
+        }
+        val columns = "id, endpoint_id, scenario, status, created_at, completed_at, event_id, planned_deliveries"
+        try {
+            Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("4").load().migrate()
+            jdbc.update("insert into $schema.webhook_endpoints (id, name, url) values (?, ?, ?)", endpoint, "Existing", "http://localhost:8090/webhooks")
+            for ((scenario, event) in fixtures) {
+                jdbc.update("insert into $schema.webhook_test_runs (id, endpoint_id, scenario, event_id, event_body, planned_deliveries) values (?, ?, ?, ?, ?, ?)",
+                    event.envelope.runId, endpoint, scenario.name, event.envelope.id, event.bodyBytes(), scenario.plannedDeliveries)
+            }
+            val before = jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")
+            val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(1)
+            assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
+            assertThat(jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")).isEqualTo(before)
+            fixtures.values.forEach { event ->
+                assertThat(jdbc.queryForObject("select event_body from $schema.webhook_test_runs where id = ?", ByteArray::class.java, event.envelope.runId))
+                    .isEqualTo(event.bodyBytes())
+            }
+            val id = UUID.randomUUID()
+            val invalid = serializer.serialize(events.userCreated(id, UUID.randomUUID()))
+            jdbc.update("insert into $schema.webhook_test_runs (id, endpoint_id, scenario, event_id, event_body) values (?, ?, 'INVALID_SIGNATURE', ?, ?)",
+                id, endpoint, invalid.envelope.id, invalid.bodyBytes())
+            assertThat(jdbc.queryForMap("select scenario, planned_deliveries from $schema.webhook_test_runs where id = ?", id))
+                .containsEntry("scenario", "INVALID_SIGNATURE").containsEntry("planned_deliveries", 1)
+            assertThat(upgrade.migrate().migrationsExecuted).isZero()
+        } finally {
+            check(schema.matches(Regex("signature_upgrade_[0-9a-f]{32}")))
             jdbc.execute("drop schema if exists $schema cascade")
         }
     }

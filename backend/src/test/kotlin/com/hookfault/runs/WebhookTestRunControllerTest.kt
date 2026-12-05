@@ -56,13 +56,14 @@ class WebhookTestRunControllerTest {
         assertThat(result.response.getHeader("Location")).isEqualTo("$path/$id")
         assertThat(result.response.getHeader("Cache-Control")).isEqualTo("no-store")
         val body = mapper.readTree(result.response.contentAsString)
-        assertThat(body.size()).isEqualTo(10)
+        assertThat(body.size()).isEqualTo(11)
         assertThat(body.path("attempt").size()).isEqualTo(8)
         assertThat(body.path("attempts").size()).isEqualTo(1)
         assertThat(body.path("plannedDeliveries").asInt()).isEqualTo(1)
         assertThat(body.path("id").asString()).isEqualTo(id.toString())
         assertThat(body.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
-        assertThat(result.response.contentAsString).doesNotContain("signature", "secret", "event_body")
+        assertThat(body.path("signatureReaction").isNull).isTrue()
+        assertThat(result.response.contentAsString).doesNotContain("\"signature\":", "X-HookFault-Signature", "secret", "event_body")
         Mockito.verify(service).execute(endpoint)
     }
 
@@ -118,6 +119,25 @@ class WebhookTestRunControllerTest {
         assertThat(body.path("attempts").size()).isEqualTo(3)
         assertThat(body.path("attempt")).isEqualTo(body.path("attempts").first())
         Mockito.verify(service).execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY)
+    }
+
+    @Test
+    fun exposesExplicitRejectionAsHttpEvidenceRatherThanAPassedSecurityVerdict() {
+        val rejectedAttempt = checkNotNull(run.attempt).copy(httpStatus = 401)
+        val rejected = run.copy(scenario = "INVALID_SIGNATURE", status = WebhookTestRunStatus.FAILED,
+            attempt = rejectedAttempt, attempts = listOf(rejectedAttempt))
+        Mockito.`when`(service.execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE)).thenReturn(rejected)
+        val result = mvc.perform(post(path).contentType("application/json")
+            .content("""{"endpointId":"$endpoint","scenario":"INVALID_SIGNATURE"}""")).andReturn()
+        assertThat(result.response.status).isEqualTo(201)
+        val body = mapper.readTree(result.response.contentAsString)
+        assertThat(body.path("status").asString()).isEqualTo("FAILED")
+        assertThat(body.path("signatureReaction").asString()).isEqualTo("REJECTED_WITH_401")
+        assertThat(body.path("attempt").path("httpStatus").asInt()).isEqualTo(401)
+        assertThat(body.path("plannedDeliveries").asInt()).isEqualTo(1)
+        assertThat(body.path("attempts").size()).isEqualTo(1)
+        assertThat(result.response.contentAsString).doesNotContain("\"signature\":", "X-HookFault-Signature", "secret")
+        Mockito.verify(service).execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE)
     }
 
     @ParameterizedTest

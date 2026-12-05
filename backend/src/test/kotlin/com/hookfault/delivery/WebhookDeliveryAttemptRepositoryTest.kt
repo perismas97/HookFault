@@ -144,7 +144,7 @@ class WebhookDeliveryAttemptRepositoryTest @Autowired constructor(
                 id, "Existing receiver", "http://localhost:8090/webhooks")
             val before = jdbc.queryForMap("select * from $schema.webhook_endpoints where id = ?", id)
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(4)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForMap("select * from $schema.webhook_endpoints where id = ?", id)).isEqualTo(before)
             assertThat(jdbc.queryForObject("select count(*) from $schema.webhook_delivery_attempts", Long::class.java)).isZero()

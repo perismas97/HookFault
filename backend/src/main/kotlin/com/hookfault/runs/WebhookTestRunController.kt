@@ -35,7 +35,7 @@ import java.util.UUID
 )
 class WebhookTestRunController(private val service: WebhookTestRunService) {
     @PostMapping(consumes = [MediaType.APPLICATION_JSON_VALUE])
-    @Operation(summary = "Execute a webhook test run", description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event bytes three times, sequentially. Each delivery has a separate attempt. HTTP_ACCEPTED requires complete 2xx responses for every planned delivery, not verified consumer side effects. No automatic retries.")
+    @Operation(summary = "Execute a webhook test run", description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event three times; INVALID_SIGNATURE sends once with a corrupted HMAC. HTTP_ACCEPTED describes delivery, not a passed security test. signatureReaction distinguishes complete 401 rejection, 2xx acceptance, other HTTP responses and delivery failure. No automatic retries.")
     @ApiResponse(responseCode = "201", description = "Run created, including runs whose delivery failed.", headers = [Header(name = "Location", description = "Relative URL for this run.", schema = Schema(type = "string"))])
     @ApiResponse(responseCode = "415", description = "Send application/json.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
     @ApiResponse(responseCode = "503", description = "No demo signing key configured.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])

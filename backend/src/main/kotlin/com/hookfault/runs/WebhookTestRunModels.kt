@@ -19,7 +19,7 @@ data class ExecuteWebhookTestRunRequest(
     @field:Pattern(regexp = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     @field:Schema(description = "Registered local endpoint UUID.", format = "uuid")
     val endpointId: String,
-    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event three times.", defaultValue = "HAPPY_PATH")
+    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends three times; INVALID_SIGNATURE sends once with a corrupted HMAC.", defaultValue = "HAPPY_PATH")
     val scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH,
 ) {
     @JsonAnySetter
@@ -31,7 +31,8 @@ data class ExecuteWebhookTestRunRequest(
 
 enum class WebhookTestScenario(val plannedDeliveries: Int) {
     HAPPY_PATH(1),
-    DUPLICATE_DELIVERY(3);
+    DUPLICATE_DELIVERY(3),
+    INVALID_SIGNATURE(1);
 
     companion object {
         @JvmStatic
@@ -48,6 +49,14 @@ enum class WebhookTestRunStatus {
     IN_PROGRESS,
     HTTP_ACCEPTED,
     FAILED,
+}
+
+enum class InvalidSignatureReaction {
+    PENDING,
+    REJECTED_WITH_401,
+    ACCEPTED_WITH_2XX,
+    OTHER_HTTP_RESPONSE,
+    DELIVERY_FAILURE,
 }
 
 data class TestRunAttemptResponse(
@@ -74,4 +83,18 @@ data class WebhookTestRunResponse(
     val attempt: TestRunAttemptResponse?,
     val plannedDeliveries: Int = 1,
     val attempts: List<TestRunAttemptResponse> = listOfNotNull(attempt),
-)
+) {
+    @get:Schema(description = "HTTP evidence for INVALID_SIGNATURE only; null for other scenarios. A complete 401 response is not proof of its cause or absence of consumer side effects.")
+    val signatureReaction: InvalidSignatureReaction?
+        get() {
+            if (scenario != WebhookTestScenario.INVALID_SIGNATURE.name) return null
+            val first = attempt ?: return InvalidSignatureReaction.PENDING
+            return when {
+                first.outcome == WebhookAttemptOutcome.IN_PROGRESS -> InvalidSignatureReaction.PENDING
+                first.outcome != WebhookAttemptOutcome.HTTP_RESPONSE -> InvalidSignatureReaction.DELIVERY_FAILURE
+                first.httpStatus == 401 -> InvalidSignatureReaction.REJECTED_WITH_401
+                first.httpStatus in 200..299 -> InvalidSignatureReaction.ACCEPTED_WITH_2XX
+                else -> InvalidSignatureReaction.OTHER_HTTP_RESPONSE
+            }
+        }
+}

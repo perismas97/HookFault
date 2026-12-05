@@ -83,7 +83,7 @@ class DuplicateDeliveryScenarioTest {
     }
 
     @ParameterizedTest
-    @EnumSource(WebhookTestScenario::class)
+    @EnumSource(value = WebhookTestScenario::class, names = ["HAPPY_PATH", "DUPLICATE_DELIVERY"])
     fun createsOneEventAndSignsTheSameBytesForEveryPlannedDelivery(scenario: WebhookTestScenario) {
         val result = subject.execute(endpoint.id, scenario)
         assertThat(result.status).isEqualTo(WebhookTestRunStatus.HTTP_ACCEPTED)

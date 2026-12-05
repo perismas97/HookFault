@@ -23,12 +23,15 @@ import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.time.Duration
+import java.time.Instant
 import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -54,6 +57,11 @@ class WebhookTestRunHttpTest @Autowired constructor(
         private val handlers = ConcurrentHashMap<String, HttpHandler>()
         private val bodies = ConcurrentHashMap<String, ByteArray>()
         private val bodyHistory = ConcurrentHashMap<String, CopyOnWriteArrayList<ByteArray>>()
+        private val signatureHeaders = ConcurrentHashMap<String, List<String>>()
+        private val timestampHeaders = ConcurrentHashMap<String, List<String>>()
+        private val validSignatures = ConcurrentHashMap<String, Boolean>()
+        private val unverifiedPaths = ConcurrentHashMap.newKeySet<String>()
+        private val closedPort = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         private val counts = ConcurrentHashMap<String, AtomicInteger>()
         private val executor = Executors.newVirtualThreadPerTaskExecutor()
         private val receiver by lazy {
@@ -71,7 +79,11 @@ class WebhookTestRunHttpTest @Autowired constructor(
                             mac.init(SecretKeySpec(testKey, "HmacSHA256"))
                             mac.update("${it.requestHeaders.getFirst("X-HookFault-Timestamp")}.".toByteArray())
                             val expected = "v1=${HexFormat.of().formatHex(mac.doFinal(body))}"
-                            if (it.requestHeaders.getFirst("X-HookFault-Signature") != expected) it.sendResponseHeaders(401, -1)
+                            signatureHeaders[path] = it.requestHeaders["X-HookFault-Signature"]?.toList() ?: emptyList()
+                            timestampHeaders[path] = it.requestHeaders["X-HookFault-Timestamp"]?.toList() ?: emptyList()
+                            val valid = it.requestHeaders.getFirst("X-HookFault-Signature") == expected
+                            validSignatures[path] = valid
+                            if (!valid && path !in unverifiedPaths) it.sendResponseHeaders(401, -1)
                             else handlers[path]?.handle(it) ?: it.sendResponseHeaders(404, -1)
                         }
                     } catch (_: IOException) {
@@ -88,7 +100,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
         @DynamicPropertySource
         fun configure(registry: DynamicPropertyRegistry) {
             registry.add("HOOKFAULT_DEMO_SIGNING_KEY_FILE") { keyFile.toString() }
-            registry.add("hookfault.webhooks.allowed-origins") { "http://127.0.0.1:${receiver.address.port}" }
+            registry.add("hookfault.webhooks.allowed-origins") { "http://127.0.0.1:${receiver.address.port},http://127.0.0.1:$closedPort" }
         }
 
         @JvmStatic
@@ -117,6 +129,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
             jdbc.update("delete from webhook_endpoints where id = ?", it)
         }
         paths.forEach { handlers.remove(it); bodies.remove(it); bodyHistory.remove(it); counts.remove(it) }
+        paths.forEach { signatureHeaders.remove(it); timestampHeaders.remove(it); validSignatures.remove(it); unverifiedPaths.remove(it) }
     }
 
     @Test
@@ -333,6 +346,137 @@ class WebhookTestRunHttpTest @Autowired constructor(
     }
 
     @Test
+    fun invalidSignatureIsReallyDifferentWhileTheBodyAndTimestampRemainValid() {
+        val endpoint = register { it.sendResponseHeaders(204, -1) }
+        val response = execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE)
+        assertThat(response.statusCode()).isEqualTo(201)
+        val run = mapper.readTree(response.body())
+        val id = UUID.fromString(run.path("id").asString())
+        assertThat(run.path("status").asString()).isEqualTo("FAILED")
+        assertThat(run.path("signatureReaction").asString()).isEqualTo("REJECTED_WITH_401")
+        assertThat(run.path("plannedDeliveries").asInt()).isEqualTo(1)
+        assertThat(run.path("attempts").size()).isEqualTo(1)
+        assertThat(run.path("attempt").path("outcome").asString()).isEqualTo("HTTP_RESPONSE")
+        assertThat(run.path("attempt").path("httpStatus").asInt()).isEqualTo(401)
+        assertThat(run.path("attempt").path("failureReason").isNull).isTrue()
+        assertFaultHeaders(paths.single())
+        assertThat(jdbc.queryForObject("select event_body from webhook_test_runs where id = ?", ByteArray::class.java, id))
+            .isEqualTo(bodies[paths.single()])
+        assertThat(mapper.readTree(bodies[paths.single()])).isEqualTo(run.path("event"))
+        repeat(2) { assertThat(mapper.readTree(get("/api/v1/test-runs/$id").body())).isEqualTo(run) }
+        assertThat(counts[paths.single()]?.get()).isEqualTo(1)
+        assertThat(response.body()).doesNotContain(signatureHeaders[paths.single()]!!.single(), "X-HookFault-Signature", "private-query-marker")
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [200, 204, 299, 403, 404, 429, 500, 503])
+    fun recordsAcceptanceAndOtherResponsesWithoutClaimingSignatureValidation(status: Int) {
+        val endpoint = register(verifySignature = false) { it.sendResponseHeaders(status, -1) }
+        val response = execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE)
+        assertThat(response.statusCode()).isEqualTo(201)
+        val run = mapper.readTree(response.body())
+        assertThat(run.path("signatureReaction").asString()).isEqualTo(if (status in 200..299) "ACCEPTED_WITH_2XX" else "OTHER_HTTP_RESPONSE")
+        assertThat(run.path("status").asString()).isEqualTo(if (status in 200..299) "HTTP_ACCEPTED" else "FAILED")
+        assertThat(run.path("attempt").path("httpStatus").asInt()).isEqualTo(status)
+        assertThat(run.path("attempt").path("outcome").asString()).isEqualTo("HTTP_RESPONSE")
+        assertFaultHeaders(paths.single())
+        assertThat(counts[paths.single()]?.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun anInvalidSignatureTimeoutIsNotRecordedAsAnExplicitRejection() {
+        val release = CountDownLatch(1)
+        val endpoint = register(verifySignature = false) { release.await(10, TimeUnit.SECONDS) }
+        try {
+            val run = mapper.readTree(execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE).body())
+            assertThat(run.path("signatureReaction").asString()).isEqualTo("DELIVERY_FAILURE")
+            assertThat(run.path("attempt").path("httpStatus").isNull).isTrue()
+            assertThat(run.path("attempt").path("failureReason").asString()).isEqualTo("TIMEOUT")
+            assertThat(run.path("status").asString()).isEqualTo("FAILED")
+            assertFaultHeaders(paths.single())
+            assertThat(counts[paths.single()]?.get()).isEqualTo(1)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun anIncompleteOversized401IsNotConfusedWithACompleteRejection() {
+        val endpoint = register(verifySignature = false) {
+            it.sendResponseHeaders(401, 0)
+            it.responseBody.write(ByteArray(MAX_WEBHOOK_RESPONSE_BYTES + 1))
+        }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE).body())
+        assertThat(run.path("signatureReaction").asString()).isEqualTo("DELIVERY_FAILURE")
+        assertThat(run.path("attempt").path("httpStatus").asInt()).isEqualTo(401)
+        assertThat(run.path("attempt").path("failureReason").asString()).isEqualTo("RESPONSE_TOO_LARGE")
+        assertThat(run.path("status").asString()).isEqualTo("FAILED")
+        assertFaultHeaders(paths.single())
+    }
+
+    @Test
+    fun anUnavailableReceiverHasNoInventedSignatureRejection() {
+        val endpoint = endpoints.create(UUID.randomUUID(), "Unavailable", "http://127.0.0.1:$closedPort/webhooks")
+            .also { endpointIds.add(it.id) }
+        val run = mapper.readTree(execute(endpoint.id, WebhookTestScenario.INVALID_SIGNATURE).body())
+        assertThat(run.path("signatureReaction").asString()).isEqualTo("DELIVERY_FAILURE")
+        assertThat(run.path("attempt").path("httpStatus").isNull).isTrue()
+        assertThat(run.path("attempt").path("failureReason").asString()).isEqualTo("NETWORK_ERROR")
+        assertThat(run.path("attempts").size()).isEqualTo(1)
+    }
+
+    @Test
+    fun anUnfinishedInvalidSignatureRunHasOnlyPendingEvidence() {
+        val received = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val endpoint = register(verifySignature = false) {
+            received.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            it.sendResponseHeaders(401, -1)
+        }
+        val future = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.INVALID_SIGNATURE), HttpResponse.BodyHandlers.ofString())
+        try {
+            assertThat(received.await(5, TimeUnit.SECONDS)).isTrue()
+            val id = jdbc.queryForObject("select id from webhook_test_runs where endpoint_id = ?", UUID::class.java, endpoint)!!
+            val pending = mapper.readTree(get("/api/v1/test-runs/$id").body())
+            assertThat(pending.path("status").asString()).isEqualTo("IN_PROGRESS")
+            assertThat(pending.path("signatureReaction").asString()).isEqualTo("PENDING")
+            release.countDown()
+            assertThat(mapper.readTree(future.get(5, TimeUnit.SECONDS).body()).path("signatureReaction").asString()).isEqualTo("REJECTED_WITH_401")
+        } finally {
+            release.countDown()
+            future.get(10, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun concurrentValidAndInvalidRunsKeepTheirOwnReactions() {
+        val endpoint = register { it.sendResponseHeaders(204, -1) }
+        val valid = client.sendAsync(executeRequest(endpoint), HttpResponse.BodyHandlers.ofString())
+        val invalid = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.INVALID_SIGNATURE), HttpResponse.BodyHandlers.ofString())
+        val accepted = mapper.readTree(valid.get(10, TimeUnit.SECONDS).body())
+        val rejected = mapper.readTree(invalid.get(10, TimeUnit.SECONDS).body())
+        assertThat(accepted.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+        assertThat(accepted.path("signatureReaction").isNull).isTrue()
+        assertThat(rejected.path("status").asString()).isEqualTo("FAILED")
+        assertThat(rejected.path("signatureReaction").asString()).isEqualTo("REJECTED_WITH_401")
+        assertThat(accepted.path("event").path("id")).isNotEqualTo(rejected.path("event").path("id"))
+        for (run in listOf(accepted, rejected)) {
+            assertThat(mapper.readTree(get("/api/v1/test-runs/${run.path("id").asString()}").body())).isEqualTo(run)
+        }
+        assertThat(counts[paths.single()]?.get()).isEqualTo(2)
+    }
+
+    private fun assertFaultHeaders(path: String) {
+        assertThat(validSignatures[path]).isFalse()
+        assertThat(signatureHeaders[path]).hasSize(1)
+        assertThat(signatureHeaders[path]!!.single()).matches("v1=[0-9a-f]{64}")
+        assertThat(timestampHeaders[path]).hasSize(1)
+        val timestamp = timestampHeaders[path]!!.single().toLong()
+        assertThat(timestamp).isBetween(Instant.now().epochSecond - 30, Instant.now().epochSecond + 30)
+    }
+
+    @Test
     fun documentsTheLiveRunApiAndItsSafeResponseShape() {
         val doc = mapper.readTree(get("/v3/api-docs").body())
         val paths = doc.path("paths")
@@ -341,7 +485,8 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val responses = paths.path("/api/v1/test-runs").path("post").path("responses")
         for (code in listOf("201", "400", "404", "413", "415", "500", "503")) assertThat(responses.has(code)).isTrue()
         val schemas = doc.path("components").path("schemas")
-        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(10)
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(11)
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("signatureReaction")).isTrue()
         assertThat(schemas.path("TestRunAttemptResponse").path("properties").size()).isEqualTo(8)
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("endpointId").path("format").asString()).isEqualTo("uuid")
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("additionalProperties").isBoolean).isTrue()
@@ -349,13 +494,14 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val scenarioProperty = schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("scenario")
         val scenarioRef = scenarioProperty.path("\$ref").asString()
         val scenarioSchema = if (scenarioRef.isEmpty()) scenarioProperty else schemas.path(scenarioRef.substringAfterLast('/'))
-        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY")
+        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY", "INVALID_SIGNATURE")
     }
 
-    private fun register(handler: HttpHandler): UUID {
+    private fun register(verifySignature: Boolean = true, handler: HttpHandler): UUID {
         val path = "/receiver-${UUID.randomUUID()}"
         paths.add(path)
         handlers[path] = handler
+        if (!verifySignature) unverifiedPaths.add(path)
         val response = client.send(HttpRequest.newBuilder(URI("http://127.0.0.1:$port/api/v1/webhook-endpoints"))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(mapOf("name" to "Test receiver",
