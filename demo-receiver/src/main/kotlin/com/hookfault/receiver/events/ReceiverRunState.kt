@@ -31,5 +31,6 @@ internal class ReceiverRunState(
     fun reset(runId: UUID) = runTransaction.write(runId) {
         jdbc.update("DELETE FROM hookfault_receiver.welcome_notifications WHERE run_id = ?", runId)
         jdbc.update("DELETE FROM hookfault_receiver.processed_events WHERE run_id = ?", runId)
+        jdbc.update("DELETE FROM hookfault_receiver.receiver_faults WHERE run_id = ?", runId)
     }
 }

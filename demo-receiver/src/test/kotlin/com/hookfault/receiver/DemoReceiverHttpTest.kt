@@ -97,6 +97,22 @@ class DemoReceiverHttpTest @Autowired constructor(private val objectMapper: Obje
         assertThat(send(request("/demo/runs").DELETE().build()).statusCode()).isEqualTo(404)
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = ["temporary-failure", "slow-response"])
+    fun faultRoutesFailClosedWithoutASigningKey(profile: String) {
+        val response = send(
+            request("/webhooks/$profile").header("Content-Type", "application/json")
+                .POST(BodyPublishers.ofString("{}")).build(),
+        )
+        assertProblem(response, 503, "Webhook verification is unavailable.")
+    }
+
+    @Test
+    fun rejectsInvalidFaultInspectionIdsWithoutADatabase() {
+        val response = send(request("/demo/runs/1-1-1-1-1/faults").GET().build())
+        assertProblem(response, 400, "Use a run ID in canonical UUID format.")
+    }
+
     private fun post(bytes: ByteArray, chunked: Boolean): HttpResponse<String> {
         val publisher = if (chunked) {
             BodyPublishers.ofInputStream { ByteArrayInputStream(bytes) }

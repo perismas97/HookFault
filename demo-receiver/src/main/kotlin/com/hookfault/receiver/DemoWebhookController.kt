@@ -2,6 +2,9 @@ package com.hookfault.receiver
 
 import com.hookfault.receiver.events.DemoEventDecoder
 import com.hookfault.receiver.events.DemoEventProcessor
+import com.hookfault.receiver.events.DEMO_RESPONSE_DELAY_MILLIS
+import com.hookfault.receiver.events.ReceiverFault
+import com.hookfault.receiver.events.ReceiverFaultProfile
 import com.hookfault.receiver.signing.WebhookSignatureVerifier
 import com.hookfault.receiver.signing.WebhookVerification
 import jakarta.servlet.http.HttpServletRequest
@@ -21,7 +24,18 @@ internal class DemoWebhookController(
     private val processor: DemoEventProcessor,
 ) {
     @PostMapping("/webhooks", consumes = [MediaType.APPLICATION_JSON_VALUE])
-    fun receive(request: HttpServletRequest): ResponseEntity<ProblemDetail> {
+    fun receive(request: HttpServletRequest): ResponseEntity<ProblemDetail> =
+        receive(request, ReceiverFaultProfile.NONE)
+
+    @PostMapping("/webhooks/temporary-failure", consumes = [MediaType.APPLICATION_JSON_VALUE])
+    fun temporaryFailure(request: HttpServletRequest): ResponseEntity<ProblemDetail> =
+        receive(request, ReceiverFaultProfile.TEMPORARY_FAILURE)
+
+    @PostMapping("/webhooks/slow-response", consumes = [MediaType.APPLICATION_JSON_VALUE])
+    fun slowResponse(request: HttpServletRequest): ResponseEntity<ProblemDetail> =
+        receive(request, ReceiverFaultProfile.SLOW_RESPONSE)
+
+    private fun receive(request: HttpServletRequest, profile: ReceiverFaultProfile): ResponseEntity<ProblemDetail> {
         if (request.contentLengthLong > MAX_WEBHOOK_BODY_BYTES) {
             return tooLarge()
         }
@@ -40,7 +54,20 @@ internal class DemoWebhookController(
             WebhookVerification.VERIFIED -> {
                 val event = decoder.decode(body)
                     ?: return problem(HttpStatus.BAD_REQUEST, "Invalid or unsupported webhook event.")
-                processor.process(event)
+                when (processor.process(event, profile)) {
+                    ReceiverFault.HTTP_500 ->
+                        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "Simulated temporary receiver failure.")
+                    ReceiverFault.DELAY_RESPONSE -> {
+                        // The effect is committed; never hold a transaction or run lock while waiting.
+                        try {
+                            Thread.sleep(DEMO_RESPONSE_DELAY_MILLIS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return problem(HttpStatus.SERVICE_UNAVAILABLE, "Delayed response interrupted.")
+                        }
+                    }
+                    ReceiverFault.NONE -> Unit
+                }
                 ResponseEntity.noContent().build()
             }
             WebhookVerification.REJECTED -> problem(HttpStatus.UNAUTHORIZED, "Webhook authentication failed.")

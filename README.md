@@ -12,8 +12,9 @@ inspection, synchronous happy-path, duplicate-delivery, and invalid-signature
 runs, a local destination allowlist, consistent API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
 PostgreSQL schema managed by Flyway. A standalone demo receiver verifies
-signatures and timestamps, processes duplicate events idempotently, and exposes
-run-scoped inspection/reset.
+signatures and timestamps, processes duplicate events idempotently, simulates
+bounded temporary failures and slow responses, and exposes run-scoped
+inspection/reset.
 
 ## Stack
 
@@ -126,6 +127,11 @@ Desktop running. Testcontainers starts a separate PostgreSQL database:
 ```powershell
 .\backend\mvnw.cmd -f demo-receiver/pom.xml clean verify
 ```
+
+Receiver tests cover authenticated fault routes, fixed budgets under concurrent
+delivery, recovery after the budget is exhausted, run/profile isolation,
+reset, PostgreSQL migration upgrades, and a sender timeout after the effect
+has committed. Delayed responses are also checked not to hold the run lock.
 
 ## Register A Webhook Endpoint
 
@@ -311,6 +317,63 @@ security test. For this scenario, accepting the corrupted signature is an
 unexpected result worth investigating. The scenario never adds automatic
 retries, bypasses the destination policy, or disables receiver verification.
 
+## Temporary Receiver Failures
+
+Choose a fault route when registering a demo endpoint. Faults are opt-in;
+`/webhooks` retains its normal behavior. Both fault routes require the same
+valid signature, fresh timestamp, supported event, and 16 KiB body limit.
+
+| Receiver path | Behavior for each run ID |
+| --- | --- |
+| `/webhooks/temporary-failure` | First two valid deliveries return `500` without processing; subsequent deliveries return `204` and process idempotently |
+| `/webhooks/slow-response` | First valid delivery commits the event, then waits 6 seconds before `204`; subsequent deliveries return `204` without that delay |
+
+For example, with the applications running in Docker Compose:
+
+```powershell
+$flakyEndpoint = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/webhook-endpoints -ContentType application/json -Body (@{
+    name = "Temporary failures"
+    url = "http://demo-receiver:8090/webhooks/temporary-failure"
+} | ConvertTo-Json)
+
+$flakyRun = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+    endpointId = $flakyEndpoint.id
+    scenario = "DUPLICATE_DELIVERY"
+} | ConvertTo-Json)
+
+$flakyRun.attempts | Format-Table attemptNumber, outcome, httpStatus, failureReason, durationMs
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($flakyRun.id)"
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($flakyRun.id)/faults"
+```
+
+Expect `500`, `500`, `204`, with one processed event and one notification.
+The run remains `FAILED` because not every planned delivery was accepted.
+These are three planned duplicates, not automatic retries.
+
+To observe a timeout, register `/webhooks/slow-response` instead and execute
+`HAPPY_PATH`. Its one attempt should record `TIMEOUT` at the sender's 5-second
+deadline, while receiver inspection shows one processed event and one
+notification. Processing commits before the response delay; a timeout or
+client disconnect does not undo that effect. A duplicate with the same run
+and event IDs can be accepted immediately, even while the first response is
+waiting. No transaction or run lock is held during the delay.
+
+`GET /demo/runs/{runId}/faults` returns `runId`, `temporaryFailuresApplied`,
+and `responseDelaysApplied`, with `Cache-Control: no-store`. These are committed
+fault claims, not proof that the sender received a response. An unknown run
+returns zero counters. Inspection does not consume faults. Counts are bounded
+to two failures and one delay per run, persist across receiver restarts, and
+are claimed atomically with processing. Invalid requests consume no budget.
+Different runs and the two profiles have independent budgets; ordinary
+`/webhooks` deliveries consume neither.
+
+Resetting `/demo/runs/{runId}` clears the effects and both fault counters for
+only that run, rearming its budgets. Wait for in-flight deliveries/responses
+before resetting; reset does not cancel a sleeping response. Each new backend
+POST generates a new run ID and therefore starts with fresh fault budgets.
+There are no request parameters for arbitrary delays or failure counts.
+Use the receiver's loopback-bound management routes only for trusted local tests.
+
 ## Inspect Webhook Endpoints
 
 | Method | Path | Result |
@@ -494,6 +557,9 @@ It must be within 300 seconds of the receiver's current Unix second, including
 both boundaries. The receiver computes the HMAC over the raw body using the
 format above and compares the two 32-byte digests with `MessageDigest.isEqual`.
 
+The normal `/webhooks` route responds as follows. The opt-in fault routes
+apply their simulation only after the same authentication and event checks.
+
 | Result | Response |
 | --- | --- |
 | Valid, supported event, including an already processed delivery | `204 No Content` |
@@ -504,15 +570,16 @@ format above and compares the two 32-byte digests with `MessageDigest.isEqual`.
 
 A valid `demo.user.created` event records a simulated welcome notification.
 The receiver applies its own Flyway migration in the `hookfault_receiver`
-schema. It stores only the identifiers and database timestamps. No real
+schema. Event/effect records store only identifiers and database timestamps;
+fault simulation additionally stores bounded run/profile counters. No real
 notification is sent.
 
 The primary key `(run_id, event_id)` survives process restarts and prevents
 retries or simultaneous requests for the same event in the same run from
 creating another notification. A single SQL statement claims the event and
 inserts the notification together; a failed write does not keep the claim.
-Both the first delivery and a valid duplicate return `204`. The timestamp
-window still applies to every delivery, including duplicates.
+On `/webhooks`, both the first delivery and a valid duplicate return `204`.
+The timestamp window still applies to every delivery, including duplicates.
 
 ### Inspect And Reset A Demo Run
 
@@ -521,7 +588,8 @@ Use the event's `runId` to inspect or clear only that run on the demo receiver:
 | Method | Path | Response |
 | --- | --- | --- |
 | GET | `/demo/runs/{runId}` | `200` with `runId`, `processedEventCount`, and `welcomeNotificationCount` |
-| DELETE | `/demo/runs/{runId}` | `204` after clearing both counts and the underlying rows for that run |
+| GET | `/demo/runs/{runId}/faults` | `200` with the run's applied fault counters |
+| DELETE | `/demo/runs/{runId}` | `204` after clearing event/effect rows and fault counters for that run |
 
 A valid but unknown run returns zero counts. Resetting it is a no-op. An invalid
 UUID returns `400`. There is no bulk reset. Use these endpoints only on the local
@@ -539,10 +607,14 @@ Invoke-RestMethod $runUrl
 ```
 
 Inspection reads both counts in one database snapshot. Reset removes the
-notifications and processed IDs in one transaction. Deliveries and resets
-for the same run are serialized in PostgreSQL; a valid delivery that runs
+notifications, processed IDs, and fault counters in one transaction. Processing
+and resets for the same run are serialized in PostgreSQL; a valid delivery that runs
 after reset can populate the run again. Pause deliveries before resetting
 when you want the run to stay empty.
+
+The receiver's `V2__create_receiver_faults.sql` adds the per-run/profile fault
+table without modifying its published V1 migration or existing event/effect
+rows. Database constraints also enforce the fixed fault limits.
 
 ## Signed Webhook Delivery
 

@@ -2,6 +2,8 @@ package com.hookfault.receiver
 
 import com.hookfault.receiver.events.ReceiverRunSnapshot
 import com.hookfault.receiver.events.ReceiverRunState
+import com.hookfault.receiver.events.ReceiverFaultSnapshot
+import com.hookfault.receiver.events.ReceiverFaultState
 import org.springframework.http.CacheControl
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
@@ -16,10 +18,14 @@ import java.util.UUID
 
 @RestController
 @RequestMapping("/demo/runs/{runId}")
-internal class ReceiverRunController(private val state: ReceiverRunState) {
+internal class ReceiverRunController(private val state: ReceiverRunState, private val faults: ReceiverFaultState) {
     @GetMapping(produces = [MediaType.APPLICATION_JSON_VALUE])
     fun inspect(@PathVariable("runId") runId: String): ResponseEntity<ReceiverRunSnapshot> =
         ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(state.inspect(parseId(runId)))
+
+    @GetMapping("/faults", produces = [MediaType.APPLICATION_JSON_VALUE])
+    fun inspectFaults(@PathVariable("runId") runId: String): ResponseEntity<ReceiverFaultSnapshot> =
+        ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(faults.inspect(parseId(runId)))
 
     @DeleteMapping
     fun reset(@PathVariable("runId") runId: String): ResponseEntity<Void> {

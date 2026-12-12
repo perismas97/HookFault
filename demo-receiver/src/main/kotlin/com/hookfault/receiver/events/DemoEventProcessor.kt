@@ -7,8 +7,18 @@ import org.springframework.stereotype.Component
 internal class DemoEventProcessor(
     private val jdbc: JdbcTemplate,
     private val runTransaction: ReceiverRunTransaction,
+    private val faults: ReceiverFaultState,
 ) {
-    fun process(event: DemoUserCreated) = runTransaction.write(event.runId) {
+    fun process(event: DemoUserCreated, profile: ReceiverFaultProfile = ReceiverFaultProfile.NONE): ReceiverFault {
+        var fault = ReceiverFault.NONE
+        runTransaction.write(event.runId) {
+            fault = faults.claim(event.runId, profile)
+            if (fault != ReceiverFault.HTTP_500) recordEvent(event)
+        }
+        return fault
+    }
+
+    private fun recordEvent(event: DemoUserCreated) {
         // Only a newly claimed event returns a row to the notification insert.
         jdbc.update(
             """

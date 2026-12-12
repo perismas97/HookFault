@@ -1,0 +1,62 @@
+package com.hookfault.receiver
+
+import com.hookfault.receiver.events.ReceiverFaultState
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.flywaydb.core.Flyway
+import org.junit.jupiter.api.Test
+import org.springframework.dao.DataIntegrityViolationException
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.datasource.DriverManagerDataSource
+import org.testcontainers.postgresql.PostgreSQLContainer
+import java.util.UUID
+
+class ReceiverFaultMigrationTest {
+    @Test
+    fun upgradesV1WithoutChangingEffectsAndKeepsBoundedFaultCountsInPostgres() {
+        PostgreSQLContainer("postgres:16-alpine").use { postgres ->
+            postgres.start()
+            val dataSource = DriverManagerDataSource(postgres.jdbcUrl, postgres.username, postgres.password)
+            val jdbc = JdbcTemplate(dataSource)
+            Flyway.configure().dataSource(dataSource).defaultSchema("hookfault_receiver").target("1").load().migrate()
+            val run = UUID.randomUUID()
+            val event = UUID.randomUUID()
+            jdbc.update("INSERT INTO hookfault_receiver.processed_events (run_id, event_id) VALUES (?, ?)", run, event)
+            jdbc.update(
+                "INSERT INTO hookfault_receiver.welcome_notifications (run_id, event_id, user_id) VALUES (?, ?, ?)",
+                run, event, UUID.randomUUID(),
+            )
+
+            val latest = Flyway.configure().dataSource(dataSource).defaultSchema("hookfault_receiver").load()
+            assertThat(latest.migrate().migrationsExecuted).isEqualTo(1)
+            latest.validate()
+            assertThat(jdbc.queryForObject("SELECT event_id FROM hookfault_receiver.processed_events", UUID::class.java))
+                .isEqualTo(event)
+            assertThat(jdbc.queryForObject("SELECT event_id FROM hookfault_receiver.welcome_notifications", UUID::class.java))
+                .isEqualTo(event)
+
+            jdbc.update(
+                "INSERT INTO hookfault_receiver.receiver_faults (run_id, profile, applied_count) VALUES (?, 'TEMPORARY_FAILURE', 2)", run,
+            )
+            jdbc.update(
+                "INSERT INTO hookfault_receiver.receiver_faults (run_id, profile, applied_count) VALUES (?, 'SLOW_RESPONSE', 1)", run,
+            )
+            assertThat(latest.migrate().migrationsExecuted).isZero()
+            val restored = ReceiverFaultState(JdbcTemplate(dataSource)).inspect(run)
+            assertThat(restored.temporaryFailuresApplied).isEqualTo(2)
+            assertThat(restored.responseDelaysApplied).isEqualTo(1)
+
+            listOf(
+                "TEMPORARY_FAILURE" to -1, "TEMPORARY_FAILURE" to 0, "TEMPORARY_FAILURE" to 3,
+                "SLOW_RESPONSE" to 0, "SLOW_RESPONSE" to 2, "UNKNOWN" to 1, "NONE" to 1,
+            ).forEach { (profile, count) ->
+                assertThatThrownBy {
+                    jdbc.update(
+                        "INSERT INTO hookfault_receiver.receiver_faults (run_id, profile, applied_count) VALUES (?, ?, ?)",
+                        UUID.randomUUID(), profile, count,
+                    )
+                }.isInstanceOf(DataIntegrityViolationException::class.java)
+            }
+        }
+    }
+}

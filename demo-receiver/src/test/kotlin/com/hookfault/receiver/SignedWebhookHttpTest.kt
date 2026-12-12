@@ -2,9 +2,15 @@ package com.hookfault.receiver
 
 import com.hookfault.receiver.events.DemoEventProcessor
 import com.hookfault.receiver.events.DemoUserCreated
+import com.hookfault.receiver.events.DEMO_RESPONSE_DELAY_MILLIS
+import com.hookfault.receiver.events.ReceiverFault
+import com.hookfault.receiver.events.ReceiverFaultProfile
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT
@@ -19,6 +25,7 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
 import java.time.Duration
 import java.time.Instant
@@ -229,18 +236,191 @@ class SignedWebhookHttpTest @Autowired internal constructor(
         assertThat(response.body()).doesNotContain("not-for-echo")
     }
 
-    private fun signedRequest(sentAt: Instant = Instant.now(), bytes: ByteArray = body): HttpRequest.Builder {
+    @Test
+    fun temporaryFailuresStopAfterTwoDeliveriesAndDoNotProcessTheFailedEvents() {
+        val path = "/webhooks/temporary-failure"
+        repeat(2) { index ->
+            val response = send(signedRequest(path = path).build())
+            assertThat(response.statusCode()).isEqualTo(500)
+            assertThat(response.headers().firstValue("Content-Type").orElse(""))
+                .startsWith("application/problem+json")
+            assertThat(objectMapper.readTree(response.body()).path("detail").asString())
+                .isEqualTo("Simulated temporary receiver failure.")
+            assertRunSnapshot(runId, 0, 0)
+            assertFaultSnapshot(runId, index + 1, 0)
+        }
+        repeat(3) { assertThat(send(signedRequest(path = path).build()).statusCode()).isEqualTo(204) }
+        assertRunSnapshot(runId, 1, 1)
+        assertFaultSnapshot(runId, 2, 0)
+    }
+
+    @Test
+    fun concurrentDeliveriesConsumeExactlyTheFixedFailureBudget() {
+        val workers = 8
+        val start = CountDownLatch(1)
+        Executors.newFixedThreadPool(workers).use { executor ->
+            val futures = (1..workers).map {
+                executor.submit<Int> {
+                    check(start.await(10, TimeUnit.SECONDS))
+                    send(signedRequest(path = "/webhooks/temporary-failure").build()).statusCode()
+                }
+            }
+            start.countDown()
+            val statuses = futures.map { it.get(15, TimeUnit.SECONDS) }
+            assertThat(statuses.count { it == 500 }).isEqualTo(2)
+            assertThat(statuses.count { it == 204 }).isEqualTo(6)
+        }
+        assertFaultSnapshot(runId, 2, 0)
+        assertRunSnapshot(runId, 1, 1)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["/webhooks/temporary-failure", "/webhooks/slow-response"])
+    fun faultsNeverBypassAuthenticationValidationOrBodyLimits(path: String) {
+        val unsigned = request(body, path).build()
+        val stale = signedRequest(sentAt = Instant.now().minusSeconds(600), path = path).build()
+        val invalidHmac = signedRequest(path = path)
+            .setHeader("X-HookFault-Signature", "v1=" + "00".repeat(32)).build()
+        val changedBody = signedRequest(path = path)
+            .POST(HttpRequest.BodyPublishers.ofString("not-for-echo")).build()
+        val duplicateHeader = signedRequest(path = path).header("X-HookFault-Signature", "another-value").build()
+        listOf(unsigned, stale, invalidHmac, changedBody, duplicateHeader).forEach {
+            val response = send(it)
+            assertThat(response.statusCode()).isEqualTo(401)
+            assertThat(response.headers().firstValue("WWW-Authenticate")).contains("HookFault-HMAC")
+            assertThat(response.body()).doesNotContain("not-for-echo")
+        }
+        val invalidEvent = body.toString(Charsets.UTF_8).replace("demo.user.created", "demo.unknown").toByteArray()
+        assertThat(send(signedRequest(bytes = invalidEvent, path = path).build()).statusCode()).isEqualTo(400)
+        assertThat(send(signedRequest(bytes = "{}".toByteArray(), path = path).build()).statusCode()).isEqualTo(400)
+        val oversized = ByteArray(MAX_WEBHOOK_BODY_BYTES + 1)
+        assertThat(send(signedRequest(bytes = oversized, path = path).build()).statusCode()).isEqualTo(413)
+        assertFaultSnapshot(runId, 0, 0)
+        assertRunSnapshot(runId, 0, 0)
+    }
+
+    @Test
+    fun slowResponseCommitsBeforeWaitingAndDoesNotHoldTheRunLockOrDelayDuplicates() {
+        val started = System.nanoTime()
+        HttpClient.newHttpClient().use { client ->
+            val first = client.sendAsync(
+                signedRequest(path = "/webhooks/slow-response").build(), HttpResponse.BodyHandlers.ofString(),
+            )
+            awaitProcessedEvent()
+            assertThat(first.isDone).isFalse()
+            assertFaultSnapshot(runId, 0, 1)
+            assertRunSnapshot(runId, 1, 1)
+
+            val duplicate = signedRequest(path = "/webhooks/slow-response").timeout(Duration.ofSeconds(2)).build()
+            assertThat(send(duplicate).statusCode()).isEqualTo(204)
+            val otherRun = UUID.randomUUID()
+            assertThat(send(signedRequest(bytes = eventBody(run = otherRun)).build()).statusCode()).isEqualTo(204)
+            assertRunSnapshot(otherRun, 1, 1)
+            assertFaultSnapshot(otherRun, 0, 0)
+
+            assertThat(first.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(204)
+        }
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+            .isGreaterThanOrEqualTo(DEMO_RESPONSE_DELAY_MILLIS)
+        assertFaultSnapshot(runId, 0, 1)
+        assertRunSnapshot(runId, 1, 1)
+    }
+
+    @Test
+    fun aFiveSecondSenderTimeoutDoesNotUndoTheCommittedEffect() {
+        val request = signedRequest(path = "/webhooks/slow-response").timeout(Duration.ofSeconds(5)).build()
+        assertThatThrownBy { send(request) }.isInstanceOf(HttpTimeoutException::class.java)
+        assertRunSnapshot(runId, 1, 1)
+        assertFaultSnapshot(runId, 0, 1)
+        assertThat(send(signedRequest(path = "/webhooks/slow-response").build()).statusCode()).isEqualTo(204)
+        assertRunSnapshot(runId, 1, 1)
+    }
+
+    @Test
+    fun normalRoutesAndOtherRunsNeverConsumeEachOthersFaultBudgets() {
+        val path = "/webhooks/temporary-failure"
+        assertThat(send(signedRequest(path = path).build()).statusCode()).isEqualTo(500)
+        assertThat(send(signedRequest().build()).statusCode()).isEqualTo(204)
+        assertFaultSnapshot(runId, 1, 0)
+        val otherRun = UUID.randomUUID()
+        assertThat(send(signedRequest(bytes = eventBody(run = otherRun), path = path).build()).statusCode()).isEqualTo(500)
+        assertFaultSnapshot(otherRun, 1, 0)
+        assertRunSnapshot(otherRun, 0, 0)
+        assertThat(send(signedRequest(path = path).build()).statusCode()).isEqualTo(500)
+        assertFaultSnapshot(runId, 2, 0)
+        assertFaultSnapshot(otherRun, 1, 0)
+        assertThat(send(signedRequest().uri(URI.create("http://127.0.0.1:$port/webhooks/unknown")).build()).statusCode())
+            .isEqualTo(404)
+    }
+
+    @Test
+    fun resetClearsBothProfilesForOnlyTheSelectedRunAndRearmsItsBudget() {
+        val event = DemoUserCreated(runId, eventId, userId)
+        assertThat(processor.process(event, ReceiverFaultProfile.TEMPORARY_FAILURE)).isEqualTo(ReceiverFault.HTTP_500)
+        assertThat(processor.process(event, ReceiverFaultProfile.SLOW_RESPONSE)).isEqualTo(ReceiverFault.DELAY_RESPONSE)
+        val otherRun = UUID.randomUUID()
+        processor.process(DemoUserCreated(otherRun, eventId, userId), ReceiverFaultProfile.TEMPORARY_FAILURE)
+        assertFaultSnapshot(runId, 1, 1)
+        assertRunSnapshot(runId, 1, 1)
+        assertThat(send(runRequest(runId).DELETE().build()).statusCode()).isEqualTo(204)
+        assertFaultSnapshot(runId, 0, 0)
+        assertRunSnapshot(runId, 0, 0)
+        assertFaultSnapshot(otherRun, 1, 0)
+        assertThat(send(signedRequest(path = "/webhooks/temporary-failure").build()).statusCode()).isEqualTo(500)
+        assertFaultSnapshot(runId, 1, 0)
+    }
+
+    @Test
+    fun rollingBackProcessingAlsoRollsBackItsFaultClaim() {
+        transactions.executeWithoutResult { transaction ->
+            assertThat(processor.process(DemoUserCreated(runId, eventId, userId), ReceiverFaultProfile.SLOW_RESPONSE))
+                .isEqualTo(ReceiverFault.DELAY_RESPONSE)
+            transaction.setRollbackOnly()
+        }
+        assertFaultSnapshot(runId, 0, 0)
+        assertRunSnapshot(runId, 0, 0)
+        assertThat(processor.process(DemoUserCreated(runId, eventId, userId), ReceiverFaultProfile.SLOW_RESPONSE))
+            .isEqualTo(ReceiverFault.DELAY_RESPONSE)
+        assertFaultSnapshot(runId, 0, 1)
+    }
+
+    private fun awaitProcessedEvent() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (System.nanoTime() < deadline) {
+            if (jdbc.queryForObject(
+                "select count(*) from hookfault_receiver.processed_events where run_id = ?",
+                Int::class.java, runId,
+            ) == 1) return
+            Thread.sleep(20)
+        }
+        error("Receiver did not commit the event before the response delay elapsed")
+    }
+
+    private fun assertFaultSnapshot(run: UUID, failures: Int, delays: Int) {
+        val response = send(runRequest(run).uri(URI.create("http://127.0.0.1:$port/demo/runs/$run/faults")).GET().build())
+        assertThat(response.statusCode()).isEqualTo(200)
+        assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
+        val snapshot = objectMapper.readTree(response.body())
+        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "temporaryFailuresApplied", "responseDelaysApplied")
+        assertThat(snapshot.path("runId").asString()).isEqualTo(run.toString())
+        assertThat(snapshot.path("temporaryFailuresApplied").asInt()).isEqualTo(failures)
+        assertThat(snapshot.path("responseDelaysApplied").asInt()).isEqualTo(delays)
+    }
+
+    private fun signedRequest(
+        sentAt: Instant = Instant.now(), bytes: ByteArray = body, path: String = "/webhooks",
+    ): HttpRequest.Builder {
         val timestamp = sentAt.epochSecond.toString()
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(testKey, "HmacSHA256"))
         val digest = mac.doFinal("$timestamp.".toByteArray(Charsets.US_ASCII) + bytes)
-        return request(bytes)
+        return request(bytes, path)
             .header("X-HookFault-Timestamp", timestamp)
             .header("X-HookFault-Signature", "v1=${HexFormat.of().formatHex(digest)}")
     }
 
-    private fun request(bytes: ByteArray): HttpRequest.Builder =
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/webhooks"))
+    private fun request(bytes: ByteArray, path: String = "/webhooks"): HttpRequest.Builder =
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
             .header("Content-Type", "application/json")
             .timeout(Duration.ofSeconds(10))
             .POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
