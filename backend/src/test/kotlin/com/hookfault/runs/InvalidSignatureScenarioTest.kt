@@ -164,5 +164,5 @@ class InvalidSignatureScenarioTest {
     }
 
     private fun service(signer: WebhookEventSigner) =
-        WebhookTestRunService(endpoints, destinations, factory, serializer, signer, delivery, repository)
+        WebhookTestRunService(endpoints, destinations, factory, serializer, signer, delivery, repository, WebhookRetryDelay())
 }

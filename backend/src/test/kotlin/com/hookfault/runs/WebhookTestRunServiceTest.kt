@@ -38,7 +38,7 @@ class WebhookTestRunServiceTest {
     private val signer = WebhookEventSigner(DemoSigningKey(MockEnvironment()))
     private val service = WebhookTestRunService(
         endpoints, WebhookDestinationPolicy(WebhookDestinationProperties(listOf("http://localhost:8090"))),
-        WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signer, delivery, runs,
+        WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signer, delivery, runs, WebhookRetryDelay(),
     )
 
     @Test
@@ -86,7 +86,7 @@ class WebhookTestRunServiceTest {
         Mockito.`when`(endpoints.get(endpointId)).thenReturn(WebhookEndpoint(endpointId, "Demo", "http://localhost:8090/webhooks", now))
         val subject = WebhookTestRunService(endpoints,
             WebhookDestinationPolicy(WebhookDestinationProperties(listOf("http://localhost:8090"))),
-            WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signedEvents, sender, repository)
+            WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signedEvents, sender, repository, WebhookRetryDelay())
         assertThatThrownBy { subject.execute(endpointId) }.isSameAs(error)
         assertThat(sends).isEqualTo(if (afterDelivery) 1 else 0)
     }

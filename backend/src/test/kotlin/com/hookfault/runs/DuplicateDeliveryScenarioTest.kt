@@ -79,7 +79,7 @@ class DuplicateDeliveryScenarioTest {
         val serializer = WebhookEventSerializer(JsonMapper.builder().addModule(KotlinModule.Builder().build()).build())
         subject = WebhookTestRunService(endpoints,
             WebhookDestinationPolicy(WebhookDestinationProperties(listOf("http://localhost:8090"))),
-            WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signer, sender, repository)
+            WebhookEventFactory(Clock.fixed(now, ZoneOffset.UTC)), serializer, signer, sender, repository, WebhookRetryDelay())
     }
 
     @ParameterizedTest

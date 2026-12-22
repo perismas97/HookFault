@@ -4,6 +4,7 @@ import com.hookfault.PostgresTestConfiguration
 import com.hookfault.endpoints.WebhookEndpointRepository
 import com.hookfault.http.MAX_WEBHOOK_RESPONSE_BYTES
 import com.sun.net.httpserver.HttpHandler
+import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
@@ -56,6 +57,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
         private val keyFile = Files.write(directory.resolve("test-key"), testKey)
         private val handlers = ConcurrentHashMap<String, HttpHandler>()
         private val bodies = ConcurrentHashMap<String, ByteArray>()
+        private val requestBodies = ConcurrentHashMap<HttpExchange, ByteArray>()
         private val bodyHistory = ConcurrentHashMap<String, CopyOnWriteArrayList<ByteArray>>()
         private val signatureHeaders = ConcurrentHashMap<String, List<String>>()
         private val timestampHeaders = ConcurrentHashMap<String, List<String>>()
@@ -72,6 +74,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
                         exchange.use {
                             val path = it.requestURI.path
                             val body = it.requestBody.readAllBytes()
+                            requestBodies[it] = body
                             bodies[path] = body
                             bodyHistory.computeIfAbsent(path) { CopyOnWriteArrayList() }.add(body)
                             counts.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
@@ -90,6 +93,8 @@ class WebhookTestRunHttpTest @Autowired constructor(
                         // The bounded client cancels oversized responses and timed-out calls.
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
+                    } finally {
+                        requestBodies.remove(exchange)
                     }
                 }
                 start()
@@ -467,6 +472,158 @@ class WebhookTestRunHttpTest @Autowired constructor(
         assertThat(counts[paths.single()]?.get()).isEqualTo(2)
     }
 
+    @Test
+    fun retriesTransientResponsesWithBoundedWaitsAndReadsEveryPersistedAttempt() {
+        val receivedAt = CopyOnWriteArrayList<Long>()
+        val timestamps = CopyOnWriteArrayList<Long>()
+        val number = AtomicInteger()
+        val endpoint = register {
+            receivedAt.add(System.nanoTime())
+            timestamps.add(it.requestHeaders.getFirst("X-HookFault-Timestamp").toLong())
+            it.sendResponseHeaders(if (number.incrementAndGet() <= 2) 500 else 204, -1)
+        }
+        val response = execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE)
+        assertThat(response.statusCode()).isEqualTo(201)
+        val run = mapper.readTree(response.body())
+        assertThat(run.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
+        assertThat(run.path("retryOutcome").asString()).isEqualTo("DELIVERED")
+        assertThat(run.path("signatureReaction").isNull).isTrue()
+        assertThat(run.path("plannedDeliveries").asInt()).isEqualTo(1)
+        assertThat(run.path("maxAttempts").asInt()).isEqualTo(3)
+        assertThat(run.path("attempts").values().map { it.path("httpStatus").asInt() }).containsExactly(500, 500, 204)
+        assertThat(run.path("attempt")).isEqualTo(run.path("attempts").first())
+        assertThat(receivedAt).hasSize(3)
+        assertThat(TimeUnit.NANOSECONDS.toMillis(receivedAt[1] - receivedAt[0])).isGreaterThanOrEqualTo(475)
+        assertThat(TimeUnit.NANOSECONDS.toMillis(receivedAt[2] - receivedAt[1])).isGreaterThanOrEqualTo(975)
+        assertThat(timestamps.last()).isGreaterThan(timestamps.first())
+        val original = bodies[paths.single()]
+        bodyHistory[paths.single()]!!.forEach { assertThat(it).isEqualTo(original) }
+        val id = UUID.fromString(run.path("id").asString())
+        assertThat(jdbc.queryForObject("select event_body from webhook_test_runs where id = ?", ByteArray::class.java, id))
+            .isEqualTo(original)
+        assertThat(mapper.readTree(get("/api/v1/test-runs/$id").body())).isEqualTo(run)
+        assertThat(number.get()).isEqualTo(3)
+        assertThat(response.body()).doesNotContain("private-query-marker", "X-HookFault-Signature", "event_body")
+    }
+
+    @Test
+    fun exhaustingRetriesHasAStoredTerminalOutcomeAndNeverSendsAFourthRequest() {
+        val endpoint = register { it.sendResponseHeaders(503, -1) }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE).body())
+        assertThat(run.path("status").asString()).isEqualTo("FAILED")
+        assertThat(run.path("retryOutcome").asString()).isEqualTo("EXHAUSTED")
+        assertThat(run.path("completedAt").isNull).isFalse()
+        assertThat(run.path("attempts").size()).isEqualTo(3)
+        assertThat(run.path("attempts").values().map { it.path("attemptNumber").asInt() }).containsExactly(1, 2, 3)
+        assertThat(mapper.readTree(get("/api/v1/test-runs/${run.path("id").asString()}").body())).isEqualTo(run)
+        assertThat(counts[paths.single()]?.get()).isEqualTo(3)
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [204, 301, 401, 403, 422, 501])
+    fun acceptedResponsesAndPermanentRejectionsNeverAddRetries(status: Int) {
+        val endpoint = register { it.sendResponseHeaders(status, -1) }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE).body())
+        assertThat(run.path("retryOutcome").asString()).isEqualTo(if (status == 204) "DELIVERED" else "NON_RETRYABLE")
+        assertThat(run.path("status").asString()).isEqualTo(if (status == 204) "HTTP_ACCEPTED" else "FAILED")
+        assertThat(run.path("attempts").size()).isEqualTo(1)
+        assertThat(counts[paths.single()]?.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun anOversized500ResponseIsNotMistakenForARetryableCompleteResponse() {
+        val endpoint = register {
+            val oversized = ByteArray(MAX_WEBHOOK_RESPONSE_BYTES + 1)
+            it.sendResponseHeaders(500, oversized.size.toLong())
+            it.responseBody.write(oversized)
+        }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE).body())
+        assertThat(run.path("retryOutcome").asString()).isEqualTo("NON_RETRYABLE")
+        assertThat(run.path("attempt").path("failureReason").asString()).isEqualTo("RESPONSE_TOO_LARGE")
+        assertThat(run.path("attempt").path("httpStatus").asInt()).isEqualTo(500)
+        assertThat(counts[paths.single()]?.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun aTimedOutFirstResponseCanBeFollowedByAnAcceptedRetry() {
+        val number = AtomicInteger()
+        val endpoint = register {
+            if (number.incrementAndGet() == 1) Thread.sleep(6_000)
+            it.sendResponseHeaders(204, -1)
+        }
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE).body())
+        assertThat(run.path("retryOutcome").asString()).isEqualTo("DELIVERED")
+        assertThat(run.path("attempts").size()).isEqualTo(2)
+        assertThat(run.path("attempts")[0].path("failureReason").asString()).isEqualTo("TIMEOUT")
+        assertThat(run.path("attempts")[1].path("httpStatus").asInt()).isEqualTo(204)
+        assertThat(number.get()).isEqualTo(2)
+    }
+
+    @Test
+    fun connectionFailuresAreBoundedAndRemainDistinctFromHttpRejections() {
+        val endpoint = endpoints.create(UUID.randomUUID(), "Offline", "http://127.0.0.1:$closedPort/webhooks").id
+        endpointIds.add(endpoint)
+        val run = mapper.readTree(execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE).body())
+        assertThat(run.path("retryOutcome").asString()).isEqualTo("EXHAUSTED")
+        assertThat(run.path("attempts").size()).isEqualTo(3)
+        run.path("attempts").values().forEach {
+            assertThat(it.path("failureReason").asString()).isEqualTo("NETWORK_ERROR")
+            assertThat(it.path("httpStatus").isNull).isTrue()
+        }
+    }
+
+    @Test
+    fun inspectionDuringARetryShowsPendingEvidenceAndDoesNotTriggerMoreSends() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val number = AtomicInteger()
+        val endpoint = register {
+            if (number.incrementAndGet() == 1) it.sendResponseHeaders(500, -1)
+            else {
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                it.sendResponseHeaders(204, -1)
+            }
+        }
+        val future = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.TRANSIENT_FAILURE), HttpResponse.BodyHandlers.ofString())
+        try {
+            assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue()
+            val id = mapper.readTree(checkNotNull(bodies[paths.single()])).path("runId").asString()
+            val pending = mapper.readTree(get("/api/v1/test-runs/$id").body())
+            assertThat(pending.path("status").asString()).isEqualTo("IN_PROGRESS")
+            assertThat(pending.path("retryOutcome").asString()).isEqualTo("PENDING")
+            assertThat(pending.path("attempts").size()).isEqualTo(2)
+            assertThat(pending.path("attempts")[0].path("httpStatus").asInt()).isEqualTo(500)
+            assertThat(pending.path("attempts")[1].path("outcome").asString()).isEqualTo("IN_PROGRESS")
+            assertThat(number.get()).isEqualTo(2)
+        } finally {
+            release.countDown()
+        }
+        assertThat(mapper.readTree(future.get(10, TimeUnit.SECONDS).body()).path("retryOutcome").asString()).isEqualTo("DELIVERED")
+        assertThat(number.get()).isEqualTo(2)
+    }
+
+    @Test
+    fun concurrentRetryRunsKeepTheirOwnEventIdentityAndAttemptSequences() {
+        val perRun = ConcurrentHashMap<String, AtomicInteger>()
+        val endpoint = register {
+            val runId = mapper.readTree(checkNotNull(requestBodies[it])).path("runId").asString()
+            val number = perRun.computeIfAbsent(runId) { AtomicInteger() }.incrementAndGet()
+            it.sendResponseHeaders(if (number < 3) 500 else 204, -1)
+        }
+        val first = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.TRANSIENT_FAILURE), HttpResponse.BodyHandlers.ofString())
+        val second = client.sendAsync(executeRequest(endpoint, WebhookTestScenario.TRANSIENT_FAILURE), HttpResponse.BodyHandlers.ofString())
+        val results = listOf(first, second).map { mapper.readTree(it.get(15, TimeUnit.SECONDS).body()) }
+        assertThat(results.map { it.path("id").asString() }.toSet()).hasSize(2)
+        results.forEach { run ->
+            assertThat(run.path("retryOutcome").asString()).isEqualTo("DELIVERED")
+            assertThat(run.path("attempts").values().map { it.path("attemptNumber").asInt() }).containsExactly(1, 2, 3)
+            assertThat(jdbc.queryForObject("select count(*) from webhook_delivery_attempts where run_id = ?",
+                Long::class.java, UUID.fromString(run.path("id").asString()))).isEqualTo(3)
+        }
+        assertThat(counts[paths.single()]?.get()).isEqualTo(6)
+    }
+
     private fun assertFaultHeaders(path: String) {
         assertThat(validSignatures[path]).isFalse()
         assertThat(signatureHeaders[path]).hasSize(1)
@@ -485,8 +642,10 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val responses = paths.path("/api/v1/test-runs").path("post").path("responses")
         for (code in listOf("201", "400", "404", "413", "415", "500", "503")) assertThat(responses.has(code)).isTrue()
         val schemas = doc.path("components").path("schemas")
-        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(11)
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(13)
         assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("signatureReaction")).isTrue()
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("retryOutcome")).isTrue()
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("maxAttempts")).isTrue()
         assertThat(schemas.path("TestRunAttemptResponse").path("properties").size()).isEqualTo(8)
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("endpointId").path("format").asString()).isEqualTo("uuid")
         assertThat(schemas.path("ExecuteWebhookTestRunRequest").path("additionalProperties").isBoolean).isTrue()
@@ -494,7 +653,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val scenarioProperty = schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("scenario")
         val scenarioRef = scenarioProperty.path("\$ref").asString()
         val scenarioSchema = if (scenarioRef.isEmpty()) scenarioProperty else schemas.path(scenarioRef.substringAfterLast('/'))
-        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY", "INVALID_SIGNATURE")
+        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY", "INVALID_SIGNATURE", "TRANSIENT_FAILURE")
     }
 
     private fun register(verifySignature: Boolean = true, handler: HttpHandler): UUID {

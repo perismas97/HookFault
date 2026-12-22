@@ -8,8 +8,9 @@ events, invalid signatures, and temporary delivery failures.
 ## Status
 
 The current version supports webhook endpoint registration and paginated
-inspection, synchronous happy-path, duplicate-delivery, and invalid-signature
-runs, a local destination allowlist, consistent API errors, Swagger UI, bounded
+inspection, synchronous happy-path, duplicate-delivery, invalid-signature, and
+bounded transient-failure retry runs, a local destination allowlist, consistent
+API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
 PostgreSQL schema managed by Flyway. A standalone demo receiver verifies
 signatures and timestamps, processes duplicate events idempotently, simulates
@@ -192,31 +193,33 @@ container. If both applications run directly on the host, use
 `demo.user.created` event, persists its exact UTF-8 bytes, signs them with the
 configured key, sends the scenario's bounded requests, and records each
 attempt and the run result. No arbitrary payload, URL, or repetition count is
-accepted. The call is synchronous and does not automatically retry.
+accepted. The call is synchronous. Only the opt-in `TRANSIENT_FAILURE` scenario
+retries eligible failures; the other scenarios keep their fixed send counts.
 
 The response is `201 Created` with a relative `Location` pointing to
 `GET /api/v1/test-runs/{id}`. It contains `id`, `endpointId`, `scenario`,
 `status`, creation/completion timestamps, the fictional `event`, a
-`plannedDeliveries` count, and an ordered `attempts` array with status, timing,
+`plannedDeliveries` count, a total `maxAttempts` limit, and an ordered `attempts` array with status, timing,
 and failure evidence for each delivery. `attempt` remains an alias for attempt
 number one. Reading it does not send another webhook. Responses use
 `Cache-Control: no-store`.
 `signatureReaction` describes HTTP evidence for `INVALID_SIGNATURE` and is
 `null` for the other scenarios.
+`retryOutcome` describes the `TRANSIENT_FAILURE` result and is `null` otherwise.
 
 | Run status | Meaning |
 | --- | --- |
 | `IN_PROGRESS` | Run/event committed, but no final run outcome recorded |
-| `HTTP_ACCEPTED` | Every planned delivery returned a complete bounded HTTP `2xx` response |
-| `FAILED` | Non-`2xx` response or a recorded delivery failure |
+| `HTTP_ACCEPTED` | Every planned delivery was accepted, or the retry-enabled delivery eventually returned a complete bounded `2xx` |
+| `FAILED` | A fixed-count scenario had a failed delivery, or the retry-enabled delivery stopped without acceptance |
 
 With the SAFE demo receiver, the example should produce `HTTP_ACCEPTED`, an
 attempt HTTP status of `204`, and receiver counts of one processed event and
 one welcome notification. These counts are separate consumer evidence:
 `HTTP_ACCEPTED` alone does not verify side effects in any receiver.
 
-A receiver rejection or timeout still returns a created run with `FAILED`;
-it is not confused with an API validation error. Missing endpoints return
+An unrecovered receiver rejection or delivery failure still returns a created
+run with `FAILED`; it is not confused with an API validation error. Missing endpoints return
 `404`, invalid input or disallowed stored destinations return `400`, and
 missing signing configuration returns `503` before a run is created.
 
@@ -261,8 +264,8 @@ remaining planned duplicates; it makes the final run `FAILED`, even if a later
 delivery succeeds. Persistence errors and unexpected execution interruptions
 stop the sequence and may leave the run `IN_PROGRESS`; GET never resumes it.
 
-Only the exact strings `HAPPY_PATH`, `DUPLICATE_DELIVERY`, and
-`INVALID_SIGNATURE` are accepted.
+Only the exact strings `HAPPY_PATH`, `DUPLICATE_DELIVERY`,
+`INVALID_SIGNATURE`, and `TRANSIENT_FAILURE` are accepted.
 Unknown names, numbers, objects, arrays, and explicit `null` return `400` before
 execution. There is no request field for increasing the fixed delivery counts.
 
@@ -373,6 +376,71 @@ before resetting; reset does not cancel a sleeping response. Each new backend
 POST generates a new run ID and therefore starts with fresh fault budgets.
 There are no request parameters for arbitrary delays or failure counts.
 Use the receiver's loopback-bound management routes only for trusted local tests.
+
+## Retry Transient Failures
+
+Select `TRANSIENT_FAILURE` to allow a delivery to recover from temporary errors:
+
+```powershell
+$retryEndpoint = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/webhook-endpoints -ContentType application/json -Body (@{
+    name = "Retry demo"
+    url = "http://demo-receiver:8090/webhooks/temporary-failure"
+} | ConvertTo-Json)
+
+$retryRun = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+    endpointId = $retryEndpoint.id
+    scenario = "TRANSIENT_FAILURE"
+} | ConvertTo-Json)
+
+$retryRun | Select-Object id, status, retryOutcome, maxAttempts
+$retryRun.attempts | Format-Table attemptNumber, outcome, httpStatus, failureReason, durationMs
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$($retryRun.id)"
+Invoke-RestMethod "http://127.0.0.1:8090/demo/runs/$($retryRun.id)"
+```
+
+Expect `500`, `500`, `204`, followed by `status: HTTP_ACCEPTED` and
+`retryOutcome: DELIVERED`, with one receiver effect. Unlike planned duplicates,
+failed preliminary attempts do not make a recovered retry run `FAILED`.
+
+The limit is **three total attempts**, not three additional retries. Backoff
+is 500 ms after the first eligible failure and 1 second after the second.
+There is no wait after success, permanent failure, or the final attempt.
+Each HTTP attempt retains the existing 2-second connect timeout, 5-second
+overall HTTP deadline, 16 KiB response limit, and no-redirect policy.
+The synchronous request can therefore spend about 16.5 seconds on HTTP calls
+and backoff, plus database/processing time. Callers must allow enough time.
+
+Only complete HTTP `408`, `429`, `500`, `502`, `503`, `504` responses and
+recorded `TIMEOUT`/`NETWORK_ERROR` failures are eligible. Other responses,
+including `401`, `403`, redirects, `501`, and oversized responses, stop the
+sequence. Observed `500` headers on an oversized/incomplete response do not
+override its transport outcome. This local lab uses fixed backoff, not
+`Retry-After` scheduling; it never accepts arbitrary retry counts or delays.
+
+One run, event ID, user ID, and original serialized body are reused throughout.
+Each attempt has its own ID/number and freshly generated signing headers.
+`plannedDeliveries` is one initial delivery; `maxAttempts: 3` is the cap, not
+a requirement to send three times. POST and GET include all recorded attempts
+in order, while `attempt` remains an alias for number one, even if a later
+attempt succeeded. GET never sends or resumes work.
+
+| `retryOutcome` | Meaning for `TRANSIENT_FAILURE` |
+| --- | --- |
+| `PENDING` | The run has not recorded a terminal result |
+| `DELIVERED` | A complete bounded `2xx` response ended the sequence |
+| `EXHAUSTED` | The third attempt still had an eligible transient failure |
+| `NON_RETRYABLE` | A response or recorded failure outside the retry policy stopped execution |
+
+Using `/webhooks/slow-response` demonstrates a timeout followed by an immediate
+accepted duplicate: the receiver has already committed the effect before the
+first response is delayed. Retries do not guarantee exactly-once processing;
+inspect receiver counts separately to verify its idempotent behavior.
+
+No database transaction is held during HTTP or backoff. Persistence errors and
+execution interruption stop work without another automatic send or false
+completion. A crash or interrupted wait can leave `IN_PROGRESS` evidence;
+there is no background recovery or restart replay. Reposting the API request
+creates a different run, not a continuation of the old one.
 
 ## Inspect Webhook Endpoints
 
@@ -754,12 +822,19 @@ persisted `planned_deliveries` count constrained to the scenario's fixed count
 (one or three). Existing happy-path runs keep their event bytes and default to
 one planned delivery; earlier migration files are unchanged. Inspection reads
 all planned attempts matching the run, event, and endpoint in one consistent
-database snapshot and excludes attempt numbers outside the run's plan.
+database snapshot and excludes attempt numbers outside the run's persisted cap.
 
 `V5__add_invalid_signature_scenario.sql` permits `INVALID_SIGNATURE` with
 exactly one planned delivery. It changes only scenario/count constraints and
 preserves existing happy-path and duplicate runs. Earlier migrations remain
 unchanged. No signatures or derived reaction fields are added to the tables.
+
+`V6__add_transient_failure_retries.sql` permits `TRANSIENT_FAILURE` with one
+initial delivery and three maximum attempts. It adds `max_attempts`, backfills
+existing runs with their previous planned counts, and preserves their event
+bytes, attempts, lifecycle, and scenario behavior. Earlier migrations remain
+unchanged. Retry inspection uses the persisted cap rather than hiding attempts
+beyond the initial delivery.
 
 ## Tests
 
@@ -772,7 +847,7 @@ With Docker Desktop running, execute from the repository root:
 Run and scenario tests can also be selected explicitly:
 
 ```powershell
-.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,InvalidSignatureScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,InvalidSignatureScenarioTest,TransientFailureScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
 ```
 
 They cover the real registration/run/inspection HTTP flow against PostgreSQL
@@ -786,6 +861,12 @@ incorrect HMAC with unchanged JSON/timestamp, explicit rejection, unexpected
 acceptance, other responses, timeouts, unavailable receivers, incomplete
 responses, and V4 upgrades. Controller and service tests alone do not require
 Docker.
+
+Retry tests verify exact backoff, the three-attempt cap, early success,
+permanent rejection, transport failure classification, cancellation, storage
+failures, concurrent run isolation, in-progress inspection, original signed
+body bytes, and V5 migration upgrades. Real HTTP tests verify recovery after
+a timeout and that inspection never triggers another send.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

@@ -56,13 +56,15 @@ class WebhookTestRunControllerTest {
         assertThat(result.response.getHeader("Location")).isEqualTo("$path/$id")
         assertThat(result.response.getHeader("Cache-Control")).isEqualTo("no-store")
         val body = mapper.readTree(result.response.contentAsString)
-        assertThat(body.size()).isEqualTo(11)
+        assertThat(body.size()).isEqualTo(13)
         assertThat(body.path("attempt").size()).isEqualTo(8)
         assertThat(body.path("attempts").size()).isEqualTo(1)
         assertThat(body.path("plannedDeliveries").asInt()).isEqualTo(1)
         assertThat(body.path("id").asString()).isEqualTo(id.toString())
         assertThat(body.path("status").asString()).isEqualTo("HTTP_ACCEPTED")
         assertThat(body.path("signatureReaction").isNull).isTrue()
+        assertThat(body.path("retryOutcome").isNull).isTrue()
+        assertThat(body.path("maxAttempts").asInt()).isEqualTo(1)
         assertThat(result.response.contentAsString).doesNotContain("\"signature\":", "X-HookFault-Signature", "secret", "event_body")
         Mockito.verify(service).execute(endpoint)
     }
@@ -96,7 +98,7 @@ class WebhookTestRunControllerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["url", "payload", "repeatCount", "plannedDeliveries"])
+    @ValueSource(strings = ["url", "payload", "repeatCount", "plannedDeliveries", "maxAttempts", "retryDelayMs"])
     fun rejectsUnsupportedFieldsInsteadOfSilentlyRunningAnotherScenario(field: String) {
         val body = mapper.writeValueAsString(mapOf("endpointId" to endpoint.toString(), field to "do-not-expose"))
         val result = mvc.perform(post(path).contentType("application/json").content(body)).andReturn()
@@ -108,7 +110,7 @@ class WebhookTestRunControllerTest {
     @Test
     fun acceptsTheDuplicateScenarioAndExposesAllItsAttempts() {
         val attempts = (1..3).map { checkNotNull(run.attempt).copy(id = UUID.randomUUID(), attemptNumber = it) }
-        val duplicate = run.copy(scenario = "DUPLICATE_DELIVERY", plannedDeliveries = 3, attempt = attempts.first(), attempts = attempts)
+        val duplicate = run.copy(scenario = "DUPLICATE_DELIVERY", plannedDeliveries = 3, attempt = attempts.first(), attempts = attempts, maxAttempts = 3)
         Mockito.`when`(service.execute(endpoint, WebhookTestScenario.DUPLICATE_DELIVERY)).thenReturn(duplicate)
         val result = mvc.perform(post(path).contentType("application/json")
             .content("""{"endpointId":"$endpoint","scenario":"DUPLICATE_DELIVERY"}""")).andReturn()
@@ -138,6 +140,22 @@ class WebhookTestRunControllerTest {
         assertThat(body.path("attempts").size()).isEqualTo(1)
         assertThat(result.response.contentAsString).doesNotContain("\"signature\":", "X-HookFault-Signature", "secret")
         Mockito.verify(service).execute(endpoint, WebhookTestScenario.INVALID_SIGNATURE)
+    }
+
+    @Test
+    fun acceptsTheRetryScenarioAndExposesItsLimitAndFinalOutcome() {
+        val first = checkNotNull(run.attempt).copy(httpStatus = 500)
+        val second = first.copy(id = UUID.randomUUID(), attemptNumber = 2, httpStatus = 204)
+        val retried = run.copy(scenario = "TRANSIENT_FAILURE", attempt = first, attempts = listOf(first, second), maxAttempts = 3)
+        Mockito.`when`(service.execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE)).thenReturn(retried)
+        val response = mvc.perform(post(path).contentType("application/json")
+            .content("""{"endpointId":"$endpoint","scenario":"TRANSIENT_FAILURE"}""")).andReturn().response
+        assertThat(response.status).isEqualTo(201)
+        val body = mapper.readTree(response.contentAsString)
+        assertThat(body.path("maxAttempts").asInt()).isEqualTo(3)
+        assertThat(body.path("retryOutcome").asString()).isEqualTo("DELIVERED")
+        assertThat(body.path("attempts").size()).isEqualTo(2)
+        Mockito.verify(service).execute(endpoint, WebhookTestScenario.TRANSIENT_FAILURE)
     }
 
     @ParameterizedTest

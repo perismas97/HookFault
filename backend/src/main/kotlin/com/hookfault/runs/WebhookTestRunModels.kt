@@ -19,7 +19,7 @@ data class ExecuteWebhookTestRunRequest(
     @field:Pattern(regexp = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     @field:Schema(description = "Registered local endpoint UUID.", format = "uuid")
     val endpointId: String,
-    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends three times; INVALID_SIGNATURE sends once with a corrupted HMAC.", defaultValue = "HAPPY_PATH")
+    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends three times; INVALID_SIGNATURE corrupts the HMAC; TRANSIENT_FAILURE retries eligible failures up to three total attempts.", defaultValue = "HAPPY_PATH")
     val scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH,
 ) {
     @JsonAnySetter
@@ -29,10 +29,11 @@ data class ExecuteWebhookTestRunRequest(
     }
 }
 
-enum class WebhookTestScenario(val plannedDeliveries: Int) {
+enum class WebhookTestScenario(val plannedDeliveries: Int, val maxAttempts: Int = plannedDeliveries) {
     HAPPY_PATH(1),
     DUPLICATE_DELIVERY(3),
-    INVALID_SIGNATURE(1);
+    INVALID_SIGNATURE(1),
+    TRANSIENT_FAILURE(1, WebhookRetryPolicy.MAX_ATTEMPTS);
 
     companion object {
         @JvmStatic
@@ -59,6 +60,13 @@ enum class InvalidSignatureReaction {
     DELIVERY_FAILURE,
 }
 
+enum class TransientRetryOutcome {
+    PENDING,
+    DELIVERED,
+    EXHAUSTED,
+    NON_RETRYABLE,
+}
+
 data class TestRunAttemptResponse(
     val id: UUID,
     val attemptNumber: Int,
@@ -83,7 +91,22 @@ data class WebhookTestRunResponse(
     val attempt: TestRunAttemptResponse?,
     val plannedDeliveries: Int = 1,
     val attempts: List<TestRunAttemptResponse> = listOfNotNull(attempt),
+    @field:Schema(description = "Maximum total attempts, including the first send. Retries may stop before this limit.")
+    val maxAttempts: Int = plannedDeliveries,
 ) {
+    @get:Schema(description = "Retry outcome for TRANSIENT_FAILURE only; null for other scenarios. Delivery is not proof of consumer effects.")
+    val retryOutcome: TransientRetryOutcome?
+        get() {
+            if (scenario != WebhookTestScenario.TRANSIENT_FAILURE.name) return null
+            if (status == WebhookTestRunStatus.IN_PROGRESS) return TransientRetryOutcome.PENDING
+            if (status == WebhookTestRunStatus.HTTP_ACCEPTED) return TransientRetryOutcome.DELIVERED
+            val last = attempts.maxByOrNull { it.attemptNumber }
+            return if (last != null && last.attemptNumber == maxAttempts &&
+                WebhookRetryPolicy.isRetryable(last.outcome, last.httpStatus, last.failureReason)) {
+                TransientRetryOutcome.EXHAUSTED
+            } else TransientRetryOutcome.NON_RETRYABLE
+        }
+
     @get:Schema(description = "HTTP evidence for INVALID_SIGNATURE only; null for other scenarios. A complete 401 response is not proof of its cause or absence of consumer side effects.")
     val signatureReaction: InvalidSignatureReaction?
         get() {
