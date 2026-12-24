@@ -25,6 +25,7 @@ import java.time.Duration
 @SpringBootTest(
     webEnvironment = RANDOM_PORT,
     properties = [
+        "hookfault.receiver.mode=SAFE",
         "spring.autoconfigure.exclude=org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration," +
             "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration",
     ],

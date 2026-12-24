@@ -13,7 +13,7 @@ class WebhookDestinationRejectedException : IllegalArgumentException("Webhook de
 
 @Component
 class WebhookDestinationPolicy(properties: WebhookDestinationProperties) {
-    private val trustedHosts = setOf("localhost", "127.0.0.1", "[::1]", "demo-receiver", "host.docker.internal")
+    private val trustedHosts = setOf("localhost", "127.0.0.1", "[::1]", "demo-receiver", "demo-receiver-broken", "host.docker.internal")
     private val allowedOrigins: Set<Origin> = properties.allowedOrigins.map { value ->
         val uri = parseWebhookUrl(value)
         require(uri != null && uri.host.lowercase(Locale.ROOT) in trustedHosts &&

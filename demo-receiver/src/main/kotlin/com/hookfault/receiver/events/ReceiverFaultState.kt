@@ -1,5 +1,7 @@
 package com.hookfault.receiver.events
 
+import com.hookfault.receiver.ReceiverMode
+import com.hookfault.receiver.ReceiverSettings
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.RowMapper
 import org.springframework.stereotype.Component
@@ -21,16 +23,17 @@ internal data class ReceiverFaultSnapshot(
     val runId: UUID,
     val temporaryFailuresApplied: Int,
     val responseDelaysApplied: Int,
+    val mode: ReceiverMode,
 )
 
 @Component
-internal class ReceiverFaultState(private val jdbc: JdbcTemplate) {
+internal class ReceiverFaultState(private val jdbc: JdbcTemplate, private val settings: ReceiverSettings) {
     // Called inside the processing transaction, under the same run lock as reset.
     fun claim(runId: UUID, profile: ReceiverFaultProfile): ReceiverFault {
         if (profile == ReceiverFaultProfile.NONE) return ReceiverFault.NONE
         val claimed = jdbc.query(
             """
-            INSERT INTO hookfault_receiver.receiver_faults AS faults (run_id, profile, applied_count)
+            INSERT INTO ${settings.mode.faultsTable} AS faults (run_id, profile, applied_count)
             VALUES (?, ?, 1)
             ON CONFLICT (run_id, profile) DO UPDATE
                 SET applied_count = faults.applied_count + 1
@@ -48,9 +51,9 @@ internal class ReceiverFaultState(private val jdbc: JdbcTemplate) {
         SELECT
             COALESCE(MAX(applied_count) FILTER (WHERE profile = 'TEMPORARY_FAILURE'), 0) AS failures,
             COALESCE(MAX(applied_count) FILTER (WHERE profile = 'SLOW_RESPONSE'), 0) AS delays
-        FROM hookfault_receiver.receiver_faults WHERE run_id = ?
+        FROM ${settings.mode.faultsTable} WHERE run_id = ?
         """.trimIndent(),
-        RowMapper { row, _ -> ReceiverFaultSnapshot(runId, row.getInt("failures"), row.getInt("delays")) },
+        RowMapper { row, _ -> ReceiverFaultSnapshot(runId, row.getInt("failures"), row.getInt("delays"), settings.mode) },
         runId,
     ))
 }

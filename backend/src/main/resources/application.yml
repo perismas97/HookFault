@@ -24,6 +24,7 @@ hookfault:
       - http://127.0.0.1:8090
       - http://[::1]:8090
       - http://demo-receiver:8090
+      - http://demo-receiver-broken:8090
       - http://host.docker.internal:8090
 
 management:

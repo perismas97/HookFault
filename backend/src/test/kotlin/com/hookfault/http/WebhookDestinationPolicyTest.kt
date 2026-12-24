@@ -9,7 +9,7 @@ import org.junit.jupiter.params.provider.ValueSource
 class WebhookDestinationPolicyTest {
     private val origins = listOf(
         "http://localhost:8090", "http://127.0.0.1:8090", "http://[::1]:8090",
-        "http://demo-receiver:8090", "http://host.docker.internal:8090",
+        "http://demo-receiver:8090", "http://demo-receiver-broken:8090", "http://host.docker.internal:8090",
     )
     private val policy = WebhookDestinationPolicy(WebhookDestinationProperties(origins))
 
@@ -18,6 +18,7 @@ class WebhookDestinationPolicyTest {
         "http://localhost:8090/webhooks", "HTTP://LOCALHOST:8090/webhooks",
         "http://127.0.0.1:8090/webhooks", "http://[::1]:8090/webhooks",
         "http://demo-receiver:8090/webhooks", "http://host.docker.internal:8090/webhooks",
+        "http://demo-receiver-broken:8090/webhooks",
         "http://localhost:8090/a%20b?version=1", "http://localhost:8090",
     ])
     fun acceptsOnlyExplicitOriginsWithoutResolvingThem(url: String) {
@@ -39,6 +40,9 @@ class WebhookDestinationPolicyTest {
         "http://localhost:8090/webhooks#fragment", "http://localhost:8090\\@evil.test/webhooks",
         "//localhost:8090/webhooks", "file:///etc/passwd", "ftp://localhost:8090/webhooks",
         "http://localhost:0/", "http://localhost:65536/", "http:///webhooks", "",
+        "http://demo-receiver-broken:8091/webhooks", "https://demo-receiver-broken:8090/webhooks",
+        "http://demo-receiver-broken.evil.test:8090/webhooks", "http://demo-receiver-broken.:8090/webhooks",
+        "http://user:secret@demo-receiver-broken:8090/webhooks",
     ])
     fun rejectsOtherOriginsAndParserBypassAttempts(url: String) {
         assertThatThrownBy { policy.requireAllowed(url) }
@@ -77,6 +81,13 @@ class WebhookDestinationPolicyTest {
         val custom = WebhookDestinationPolicy(WebhookDestinationProperties(listOf("https://localhost")))
         assertThat(custom.requireAllowed("https://LOCALHOST:443/webhooks").port).isEqualTo(443)
         assertThatThrownBy { custom.requireAllowed("http://localhost:443/webhooks") }
+            .isInstanceOf(WebhookDestinationRejectedException::class.java)
+    }
+
+    @Test
+    fun theBrokenHostnameStillRequiresAnExplicitConfiguredOrigin() {
+        val restricted = WebhookDestinationPolicy(WebhookDestinationProperties(listOf("http://demo-receiver:8090")))
+        assertThatThrownBy { restricted.requireAllowed("http://demo-receiver-broken:8090/webhooks") }
             .isInstanceOf(WebhookDestinationRejectedException::class.java)
     }
 }

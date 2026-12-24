@@ -12,10 +12,10 @@ inspection, synchronous happy-path, duplicate-delivery, invalid-signature, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
-PostgreSQL schema managed by Flyway. A standalone demo receiver verifies
-signatures and timestamps, processes duplicate events idempotently, simulates
-bounded temporary failures and slow responses, and exposes run-scoped
-inspection/reset.
+PostgreSQL schema managed by Flyway. A standalone demo receiver runs in SAFE
+or deliberately non-idempotent BROKEN mode. Both verify signatures and
+timestamps, simulate bounded temporary failures and slow responses, and expose
+mode-isolated run inspection/reset.
 
 ## Stack
 
@@ -44,6 +44,7 @@ Check application health from another PowerShell terminal:
 ```powershell
 Invoke-RestMethod http://localhost:8080/actuator/health
 Invoke-RestMethod http://localhost:8090/actuator/health
+Invoke-RestMethod http://localhost:8091/actuator/health
 ```
 
 The [health endpoint](http://localhost:8080/actuator/health) returns
@@ -120,7 +121,9 @@ signing headers.
 
 From another Compose service, use `http://demo-receiver:8090/webhooks`. From
 the host, use `http://127.0.0.1:8090/webhooks`. Compose publishes the port on
-loopback only.
+loopback only. The full `docker compose up` command also starts
+`demo-receiver-broken`, running the same application with a different startup
+mode, on host port 8091.
 
 Build and run the receiver tests with the existing Maven wrapper and Docker
 Desktop running. Testcontainers starts a separate PostgreSQL database:
@@ -133,6 +136,72 @@ Receiver tests cover authenticated fault routes, fixed budgets under concurrent
 delivery, recovery after the budget is exhausted, run/profile isolation,
 reset, PostgreSQL migration upgrades, and a sender timeout after the effect
 has committed. Delayed responses are also checked not to hold the run lock.
+
+## Compare SAFE And BROKEN Receivers
+
+The BROKEN mode deliberately repeats the fictional action for every accepted
+delivery. It demonstrates missing idempotency, not disabled authentication.
+Both modes use the same signature/timestamp verification, event validation,
+request limits, and bounded fault profiles. No real notification is sent.
+
+| Mode | Compose destination | Host inspection base | Same event delivered three times |
+| --- | --- | --- | --- |
+| SAFE | `http://demo-receiver:8090/webhooks` | `http://127.0.0.1:8090` | One processed event and one notification |
+| BROKEN | `http://demo-receiver-broken:8090/webhooks` | `http://127.0.0.1:8091` | Three processing records and three notifications |
+
+Both return three `204` responses. HTTP success alone does not distinguish
+the correct consumer behavior. With the full Compose stack running, inspect
+the effects for each run:
+
+```powershell
+$targets = @(
+    @{ name = "SAFE"; url = "http://demo-receiver:8090/webhooks"; inspect = "http://127.0.0.1:8090" },
+    @{ name = "BROKEN"; url = "http://demo-receiver-broken:8090/webhooks"; inspect = "http://127.0.0.1:8091" }
+)
+
+$results = foreach ($target in $targets) {
+    $endpoint = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/webhook-endpoints -ContentType application/json -Body (@{
+        name = $target.name
+        url = $target.url
+    } | ConvertTo-Json)
+
+    $run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/v1/test-runs -ContentType application/json -Body (@{
+        endpointId = $endpoint.id
+        scenario = "DUPLICATE_DELIVERY"
+    } | ConvertTo-Json)
+
+    $state = Invoke-RestMethod "$($target.inspect)/demo/runs/$($run.id)"
+    [pscustomobject]@{
+        RunId = $run.id
+        Mode = $state.mode
+        Http = $run.attempts.httpStatus -join ","
+        Processed = $state.processedEventCount
+        Notifications = $state.welcomeNotificationCount
+    }
+}
+$results | Format-Table
+```
+
+The application defaults to `SAFE`. `HOOKFAULT_RECEIVER_MODE` accepts only
+`SAFE` or `BROKEN` at startup; invalid values prevent startup. Compose fixes
+the modes explicitly for the two named services. There is no API to change
+mode while running. The backend accepts only the new explicit Docker origin,
+not arbitrary new hosts or ports. For a backend running directly on the host,
+explicitly configure the loopback origin on port 8091 before using BROKEN.
+
+The instances share PostgreSQL and receiver migration history, but BROKEN
+uses separate `broken_*` event, notification, and fault tables. Even the same
+run/event IDs are independent across modes. Inspection includes `mode`;
+`processedEventCount` counts successful processing records, so BROKEN can
+count the same event ID repeatedly. A reset on one receiver does not delete
+the other mode's data or rearm its fault budget.
+
+`INVALID_SIGNATURE` is rejected with `401` and zero effects in either mode.
+With `TRANSIENT_FAILURE` and `/webhooks/slow-response`, both may eventually
+report `DELIVERED`, but SAFE records one notification while BROKEN records
+two: the first timed-out delivery already processed the event, and its retry
+performs the action again in BROKEN. These are local fictional examples,
+not production receiver implementations.
 
 ## Register A Webhook Endpoint
 
@@ -328,7 +397,7 @@ valid signature, fresh timestamp, supported event, and 16 KiB body limit.
 
 | Receiver path | Behavior for each run ID |
 | --- | --- |
-| `/webhooks/temporary-failure` | First two valid deliveries return `500` without processing; subsequent deliveries return `204` and process idempotently |
+| `/webhooks/temporary-failure` | First two valid deliveries return `500` without processing; subsequent deliveries return `204` and process according to the receiver mode |
 | `/webhooks/slow-response` | First valid delivery commits the event, then waits 6 seconds before `204`; subsequent deliveries return `204` without that delay |
 
 For example, with the applications running in Docker Compose:
@@ -361,7 +430,7 @@ client disconnect does not undo that effect. A duplicate with the same run
 and event IDs can be accepted immediately, even while the first response is
 waiting. No transaction or run lock is held during the delay.
 
-`GET /demo/runs/{runId}/faults` returns `runId`, `temporaryFailuresApplied`,
+`GET /demo/runs/{runId}/faults` returns `runId`, `mode`, `temporaryFailuresApplied`,
 and `responseDelaysApplied`, with `Cache-Control: no-store`. These are committed
 fault claims, not proof that the sender received a response. An unknown run
 returns zero counters. Inspection does not consume faults. Counts are bounded
@@ -431,7 +500,7 @@ attempt succeeded. GET never sends or resumes work.
 | `EXHAUSTED` | The third attempt still had an eligible transient failure |
 | `NON_RETRYABLE` | A response or recorded failure outside the retry policy stopped execution |
 
-Using `/webhooks/slow-response` demonstrates a timeout followed by an immediate
+Using the SAFE receiver's `/webhooks/slow-response` demonstrates a timeout followed by an immediate
 accepted duplicate: the receiver has already committed the effect before the
 first response is delayed. Retries do not guarantee exactly-once processing;
 inspect receiver counts separately to verify its idempotent behavior.
@@ -604,7 +673,7 @@ equivalent is:
 (umask 077; mkdir -p .secrets && set -C && openssl rand 32 > .secrets/demo-signing-key)
 ```
 
-Compose mounts this same file into the backend and receiver as
+Compose mounts this same file into the backend and both receivers as
 `/run/secrets/demo_signing_key`. The `HOOKFAULT_DEMO_SIGNING_KEY_FILE`
 environment variable contains only the path. The secret directory is ignored
 by Git and excluded from the Docker build contexts. Keep the file local, do
@@ -615,7 +684,8 @@ the local file path in both processes. A configured file must be readable and
 exactly 32 bytes; otherwise startup fails without logging its contents. If the
 setting is absent, both apps can start, but configured signing is unavailable.
 The backend signer can use the loaded key with `sign(event, sentAt)`.
-Recreate both containers after replacing the key so both load the new bytes.
+Recreate the backend and both receiver containers after replacing the key so
+all three load the new bytes.
 
 ### Receiver Verification
 
@@ -642,7 +712,7 @@ schema. Event/effect records store only identifiers and database timestamps;
 fault simulation additionally stores bounded run/profile counters. No real
 notification is sent.
 
-The primary key `(run_id, event_id)` survives process restarts and prevents
+In SAFE mode, the primary key `(run_id, event_id)` survives process restarts and prevents
 retries or simultaneous requests for the same event in the same run from
 creating another notification. A single SQL statement claims the event and
 inserts the notification together; a failed write does not keep the claim.
@@ -658,6 +728,9 @@ Use the event's `runId` to inspect or clear only that run on the demo receiver:
 | GET | `/demo/runs/{runId}` | `200` with `runId`, `processedEventCount`, and `welcomeNotificationCount` |
 | GET | `/demo/runs/{runId}/faults` | `200` with the run's applied fault counters |
 | DELETE | `/demo/runs/{runId}` | `204` after clearing event/effect rows and fault counters for that run |
+
+Both inspection responses additionally include the receiver's `mode`.
+Each endpoint operates only on the current mode's tables.
 
 A valid but unknown run returns zero counts. Resetting it is a no-op. An invalid
 UUID returns `400`. There is no bulk reset. Use these endpoints only on the local
@@ -676,13 +749,18 @@ Invoke-RestMethod $runUrl
 
 Inspection reads both counts in one database snapshot. Reset removes the
 notifications, processed IDs, and fault counters in one transaction. Processing
-and resets for the same run are serialized in PostgreSQL; a valid delivery that runs
+and resets within the same mode/run are serialized in PostgreSQL; a valid delivery that runs
 after reset can populate the run again. Pause deliveries before resetting
 when you want the run to stay empty.
 
 The receiver's `V2__create_receiver_faults.sql` adds the per-run/profile fault
 table without modifying its published V1 migration or existing event/effect
 rows. Database constraints also enforce the fixed fault limits.
+
+`V3__create_broken_receiver_state.sql` creates the isolated BROKEN tables and
+preserves the published V1/V2 migrations and all SAFE records. BROKEN assigns
+a new processing UUID per accepted delivery instead of deduplicating on event
+identity. Processing and its fictional notification still commit together.
 
 ## Signed Webhook Delivery
 
@@ -753,6 +831,7 @@ The default allowlist contains these exact origins:
 | `http://127.0.0.1:8090` | Same host or container, IPv4 loopback |
 | `http://[::1]:8090` | Same host or container, IPv6 loopback |
 | `http://demo-receiver:8090` | Docker service named `demo-receiver` |
+| `http://demo-receiver-broken:8090` | Docker service named `demo-receiver-broken` |
 | `http://host.docker.internal:8090` | Host machine from Docker Desktop |
 
 Inside a container, `localhost` refers to that container, not to Windows. For a
@@ -767,7 +846,7 @@ trailing-dot hostnames, and encoded hostnames are not aliases in the allowlist.
 
 To use a different demo port, replace `hookfault.webhooks.allowed-origins` in
 `backend/src/main/resources/application.yml` with explicit origins. Configuration
-is restricted to the five supported hostnames above; an empty list or an origin
+is restricted to the six supported hostnames above; an empty list or an origin
 with a path, query, credentials, or fragment prevents application startup. There
 is no API for changing this policy. Restrict the list to the receivers you use.
 
@@ -956,7 +1035,7 @@ memory; Docker and the operating system also need available memory.
 
 ## Local Configuration And Safety
 
-The published ports (8080, 8090, and 5432) are bound to loopback only. The database is
+The published ports (8080, 8090, 8091, and 5432) are bound to loopback only. The database is
 named `hookfault` and persists in the `hookfault-postgres` Docker volume.
 When run directly on the host, the backend and demo receiver also bind to
 `127.0.0.1` by default. Compose overrides their internal listening address,

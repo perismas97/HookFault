@@ -37,7 +37,7 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-@SpringBootTest(webEnvironment = RANDOM_PORT)
+@SpringBootTest(webEnvironment = RANDOM_PORT, properties = ["hookfault.receiver.mode=SAFE"])
 @Import(ReceiverPostgresTestConfiguration::class)
 class SignedWebhookHttpTest @Autowired internal constructor(
     private val jdbc: JdbcTemplate,
@@ -401,7 +401,8 @@ class SignedWebhookHttpTest @Autowired internal constructor(
         assertThat(response.statusCode()).isEqualTo(200)
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = objectMapper.readTree(response.body())
-        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "temporaryFailuresApplied", "responseDelaysApplied")
+        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "temporaryFailuresApplied", "responseDelaysApplied", "mode")
+        assertThat(snapshot.path("mode").asString()).isEqualTo("SAFE")
         assertThat(snapshot.path("runId").asString()).isEqualTo(run.toString())
         assertThat(snapshot.path("temporaryFailuresApplied").asInt()).isEqualTo(failures)
         assertThat(snapshot.path("responseDelaysApplied").asInt()).isEqualTo(delays)
@@ -434,7 +435,8 @@ class SignedWebhookHttpTest @Autowired internal constructor(
         assertThat(response.statusCode()).isEqualTo(200)
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = objectMapper.readTree(response.body())
-        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "processedEventCount", "welcomeNotificationCount")
+        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "processedEventCount", "welcomeNotificationCount", "mode")
+        assertThat(snapshot.path("mode").asString()).isEqualTo("SAFE")
         assertThat(snapshot.path("runId").asString()).isEqualTo(run.toString())
         assertThat(snapshot.path("processedEventCount").asLong()).isEqualTo(events)
         assertThat(snapshot.path("welcomeNotificationCount").asLong()).isEqualTo(notifications)
