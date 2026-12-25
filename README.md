@@ -8,7 +8,8 @@ events, invalid signatures, and temporary delivery failures.
 ## Status
 
 The current version supports webhook endpoint registration, paginated endpoint
-inspection and run/attempt history, synchronous happy-path, duplicate-delivery, invalid-signature, and
+inspection and run/attempt history, explicit live receiver-effect verification,
+synchronous happy-path, duplicate-delivery, invalid-signature, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
@@ -568,6 +569,69 @@ created runs or attempts can change later pages, and active run outcomes can
 change while being inspected. Stable ordering does not imply snapshot isolation
 across separate HTTP requests. No signing key is needed to read stored history.
 
+## Verify Receiver Effects
+
+Explicitly compare a completed run's expected effects with the demo receiver's
+current counters. This is separate from the delivery status and sends no new
+webhook:
+
+```powershell
+$history = Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs?limit=1"
+if ($history.items.Count -gt 0) {
+    $runId = $history.items[0].id
+    $verification = Invoke-RestMethod -Method Post "http://127.0.0.1:8080/api/v1/test-runs/$runId/verify-effects"
+    $verification | ConvertTo-Json -Depth 5
+}
+```
+
+`POST /api/v1/test-runs/{id}/verify-effects` requires no request body. It returns
+`200` with the run/event/endpoint IDs, scenario, original `runStatus`,
+`checkedAt`, `status`, `reason`, expected counts, observed counts/mode when
+available, and the inspection HTTP status. Responses use `Cache-Control: no-store`.
+Invalid run UUIDs return `400`; unknown runs return `404`.
+
+| Effect status | Meaning |
+| --- | --- |
+| `MATCH` | Both receiver-reported counters equal the scenario's targets |
+| `MISMATCH` | Valid receiver evidence was obtained, but at least one counter differs |
+| `UNVERIFIED` | The run is unfinished, evidence is missing, or receiver inspection is unavailable/unsupported/invalid |
+
+The target is one processed event and one notification for `HAPPY_PATH`,
+`DUPLICATE_DELIVERY`, and `TRANSIENT_FAILURE`; `INVALID_SIGNATURE` targets zero
+of each. The mode label does not determine the result. A BROKEN receiver can
+match a single delivery but mismatch three duplicates. An HTTP-accepted run
+can have mismatching effects, while a timed-out delivery can still have its
+one expected effect.
+
+The backend makes one bounded GET to `/demo/runs/{runId}` on the registered
+endpoint's validated origin. Webhook paths and query strings are discarded;
+no signing headers, URL tokens, credentials, or payloads are forwarded.
+Inspection keeps the 2-second connect timeout, 5-second complete-response
+deadline, 16 KiB response cap, no redirects, and no system proxy. It does not
+retry or hold a database transaction during HTTP.
+
+The supported demo protocol requires HTTP `200`, JSON, and exactly one
+`X-HookFault-Receiver: demo-v1` response header. The body must contain the same
+canonical `runId`, a known `SAFE`/`BROKEN` mode, and two nonnegative integer
+counters. Missing/extra/duplicate fields, trailing JSON, invalid counters,
+and another run's data are not accepted as observations. The header identifies
+the protocol, not authenticated receiver identity; use trusted local receivers.
+
+Unavailable inspection reports `UNVERIFIED` with a bounded reason such as
+`TIMEOUT`, `NETWORK_ERROR`, `UNSUPPORTED_RECEIVER`, `INVALID_RESPONSE`,
+`RESPONSE_TOO_LARGE`, `HTTP_ERROR`, or `DESTINATION_NOT_ALLOWED`. Observed counts
+remain `null`, never fabricated zeros. Unfinished runs or attempts are not
+queried. Original run/attempt records, history, and the receiver state are not
+modified by verification; ordinary detail/history GETs never trigger inspection.
+
+This compares live receiver-reported counters, not a persisted reliability
+report, independent audit, or security verdict. Matching zero effects does
+not itself prove why an invalid-signature request was rejected. An unmet
+one-effect target can result from delivery failure rather than a consumer bug.
+After a receiver reset, a new check can change `MATCH` to `MISMATCH` without
+changing the original HTTP outcome. `checkedAt` describes when this observation
+was made; verification does not reconstruct deleted receiver state.
+
 ## Inspect Webhook Endpoints
 
 | Method | Path | Result |
@@ -788,6 +852,8 @@ Use the event's `runId` to inspect or clear only that run on the demo receiver:
 
 Both inspection responses additionally include the receiver's `mode`.
 Each endpoint operates only on the current mode's tables.
+The run snapshot GET additionally returns `X-HookFault-Receiver: demo-v1` for
+the backend's explicit effect-verification client. Its JSON fields are unchanged.
 
 A valid but unknown run returns zero counts. Resetting it is a no-op. An invalid
 UUID returns `400`. There is no bulk reset. Use these endpoints only on the local
@@ -1016,6 +1082,19 @@ evidence, record isolation, safe parameter errors, live OpenAPI schemas, and
 V6 migration upgrades. They also check that history reads neither deliver
 webhooks nor change run/attempt records, and avoid deserializing stored event
 bodies in metadata and attempt pages.
+
+Effect-verification unit tests run without PostgreSQL:
+
+```powershell
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=ReceiverSnapshotDecoderTest,ReceiverInspectionClientTest,ReceiverEffectVerificationServiceTest" test
+```
+
+They cover counter comparison independent of HTTP outcome/mode, strict response
+decoding, missing evidence, unsupported receivers, query/header stripping,
+redirect rejection, complete-response deadlines, byte limits, and network errors.
+`ReceiverEffectVerificationHttpTest` requires Docker and verifies the live API,
+unchanged stored evidence, reset-sensitive observations, and no inspection from
+ordinary GETs. Receiver tests check the protocol header in both modes.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

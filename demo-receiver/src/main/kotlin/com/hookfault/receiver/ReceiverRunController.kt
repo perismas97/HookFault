@@ -21,7 +21,8 @@ import java.util.UUID
 internal class ReceiverRunController(private val state: ReceiverRunState, private val faults: ReceiverFaultState) {
     @GetMapping(produces = [MediaType.APPLICATION_JSON_VALUE])
     fun inspect(@PathVariable("runId") runId: String): ResponseEntity<ReceiverRunSnapshot> =
-        ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(state.inspect(parseId(runId)))
+        ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("X-HookFault-Receiver", "demo-v1")
+            .body(state.inspect(parseId(runId)))
 
     @GetMapping("/faults", produces = [MediaType.APPLICATION_JSON_VALUE])
     fun inspectFaults(@PathVariable("runId") runId: String): ResponseEntity<ReceiverFaultSnapshot> =

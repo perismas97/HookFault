@@ -234,6 +234,7 @@ class BrokenReceiverHttpTest @Autowired internal constructor(
     private fun assertState(id: UUID, effects: Long) {
         val response = send(management(id).GET().build())
         assertThat(response.statusCode()).isEqualTo(200)
+        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v1")
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = mapper.readTree(response.body())
         assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "mode", "processedEventCount", "welcomeNotificationCount")

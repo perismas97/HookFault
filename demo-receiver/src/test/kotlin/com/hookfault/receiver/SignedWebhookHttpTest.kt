@@ -433,6 +433,7 @@ class SignedWebhookHttpTest @Autowired internal constructor(
     private fun assertRunSnapshot(run: UUID, events: Long, notifications: Long) {
         val response = send(runRequest(run).GET().build())
         assertThat(response.statusCode()).isEqualTo(200)
+        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v1")
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = objectMapper.readTree(response.body())
         assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "processedEventCount", "welcomeNotificationCount", "mode")
