@@ -62,6 +62,67 @@ class WebhookTestRunServiceTest {
         Mockito.verifyNoInteractions(delivery, endpoints)
     }
 
+    @Test
+    fun listsBoundedMetadataWithoutSigningOrContactingAReceiver() {
+        val summaries = (1..3).map {
+            WebhookTestRunSummary(UUID.randomUUID(), endpointId, UUID.randomUUID(), "HAPPY_PATH",
+                WebhookTestRunStatus.IN_PROGRESS, now, null, 1, 1)
+        }
+        Mockito.`when`(runs.findPage(3, 10)).thenReturn(summaries)
+        val page = service.list(2, 10)
+        assertThat(page.items).containsExactlyElementsOf(summaries.take(2))
+        assertThat(page.limit).isEqualTo(2)
+        assertThat(page.offset).isEqualTo(10)
+        assertThat(page.hasMore).isTrue()
+        Mockito.verify(runs).findPage(3, 10)
+        Mockito.verifyNoMoreInteractions(runs)
+        Mockito.verifyNoInteractions(delivery, endpoints)
+    }
+
+    @Test
+    fun distinguishesEmptyAttemptPagesFromUnknownRunsWithoutDelivering() {
+        val existing = UUID.randomUUID()
+        Mockito.`when`(runs.findAttemptPage(existing, 21, 1000)).thenReturn(emptyList())
+        val page = service.listAttempts(existing, 20, 1000)
+        assertThat(page.runId).isEqualTo(existing)
+        assertThat(page.items).isEmpty()
+        assertThat(page.hasMore).isFalse()
+        val missing = UUID.randomUUID()
+        Mockito.`when`(runs.findAttemptPage(missing, 21, 0)).thenReturn(null)
+        assertThatThrownBy { service.listAttempts(missing, 20, 0) }.isInstanceOf(WebhookTestRunNotFoundException::class.java)
+        Mockito.verifyNoInteractions(delivery, endpoints)
+    }
+
+    @Test
+    fun readsOneExtraAttemptToDetermineWhetherAnotherPageExists() {
+        val id = UUID.randomUUID()
+        val attempts = (1..3).map {
+            TestRunAttemptResponse(UUID.randomUUID(), it, WebhookAttemptOutcome.HTTP_RESPONSE, 204, null, 10, now, now)
+        }
+        Mockito.`when`(runs.findAttemptPage(id, 3, 0)).thenReturn(attempts)
+        val page = service.listAttempts(id, 2, 0)
+        assertThat(page.items).containsExactlyElementsOf(attempts.take(2))
+        assertThat(page.hasMore).isTrue()
+        Mockito.verify(runs).findAttemptPage(id, 3, 0)
+        Mockito.verifyNoMoreInteractions(runs)
+        Mockito.verifyNoInteractions(delivery, endpoints)
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [0, -1, 101, Int.MAX_VALUE])
+    fun rejectsInvalidHistoryLimitsBeforeAnyQuery(limit: Int) {
+        assertThatThrownBy { service.list(limit, 0) }.isInstanceOf(InvalidTestRunPaginationException::class.java)
+        assertThatThrownBy { service.listAttempts(UUID.randomUUID(), limit, 0) }.isInstanceOf(InvalidTestRunPaginationException::class.java)
+        Mockito.verifyNoInteractions(runs, delivery, endpoints)
+    }
+
+    @Test
+    fun rejectsNegativeHistoryOffsetsBeforeAnyQuery() {
+        assertThatThrownBy { service.list(20, -1) }.isInstanceOf(InvalidTestRunPaginationException::class.java)
+        assertThatThrownBy { service.listAttempts(UUID.randomUUID(), 20, -1) }.isInstanceOf(InvalidTestRunPaginationException::class.java)
+        Mockito.verifyNoInteractions(runs, delivery, endpoints)
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = [false, true])
     fun neverResendsWhenARunWriteFails(afterDelivery: Boolean) {

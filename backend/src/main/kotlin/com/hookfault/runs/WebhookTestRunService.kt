@@ -78,4 +78,22 @@ class WebhookTestRunService(
     }
 
     fun get(id: UUID): WebhookTestRunResponse = runs.findById(id) ?: throw WebhookTestRunNotFoundException()
+
+    @Transactional(readOnly = true)
+    fun list(limit: Int, offset: Int): WebhookTestRunListResponse {
+        requirePagination(limit, offset)
+        val rows = runs.findPage(limit + 1, offset)
+        return WebhookTestRunListResponse(rows.take(limit), limit, offset, rows.size > limit)
+    }
+
+    @Transactional(readOnly = true)
+    fun listAttempts(id: UUID, limit: Int, offset: Int): TestRunAttemptListResponse {
+        requirePagination(limit, offset)
+        val rows = runs.findAttemptPage(id, limit + 1, offset) ?: throw WebhookTestRunNotFoundException()
+        return TestRunAttemptListResponse(id, rows.take(limit), limit, offset, rows.size > limit)
+    }
+
+    private fun requirePagination(limit: Int, offset: Int) {
+        if (limit !in 1..MAX_HISTORY_LIMIT || offset < 0) throw InvalidTestRunPaginationException()
+    }
 }

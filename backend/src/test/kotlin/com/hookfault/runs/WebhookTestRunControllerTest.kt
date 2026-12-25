@@ -79,6 +79,52 @@ class WebhookTestRunControllerTest {
         Mockito.verifyNoMoreInteractions(service)
     }
 
+    @Test
+    fun listsRunMetadataWithDefaultPaginationAndNoCache() {
+        val summary = WebhookTestRunSummary(id, endpoint, run.event.id, run.scenario, run.status, now, now, 1, 1)
+        Mockito.`when`(service.list(20, 0)).thenReturn(WebhookTestRunListResponse(listOf(summary), 20, 0, false))
+        val response = mvc.perform(get(path)).andReturn().response
+        assertThat(response.status).isEqualTo(200)
+        assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store")
+        val body = mapper.readTree(response.contentAsString)
+        assertThat(body.size()).isEqualTo(4)
+        assertThat(body.path("items").first().size()).isEqualTo(9)
+        assertThat(body.path("items").first().path("id").asString()).isEqualTo(id.toString())
+        assertThat(response.contentAsString).doesNotContain("payload", "event_body", "X-HookFault", "Demo user")
+        Mockito.verify(service).list(20, 0)
+        Mockito.verifyNoMoreInteractions(service)
+    }
+
+    @Test
+    fun listsAttemptPagesUsingCanonicalIdsAndExplicitPagination() {
+        Mockito.`when`(service.listAttempts(id, 1, 2)).thenReturn(TestRunAttemptListResponse(id, listOf(checkNotNull(run.attempt)), 1, 2, false))
+        val response = mvc.perform(get("$path/${id.toString().uppercase()}/attempts?limit=1&offset=2")).andReturn().response
+        assertThat(response.status).isEqualTo(200)
+        assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store")
+        val body = mapper.readTree(response.contentAsString)
+        assertThat(body.size()).isEqualTo(5)
+        assertThat(body.path("items").first().size()).isEqualTo(8)
+        assertThat(body.path("runId").asString()).isEqualTo(id.toString())
+        assertThat(body.path("offset").asInt()).isEqualTo(2)
+        Mockito.verify(service).listAttempts(id, 1, 2)
+        Mockito.verifyNoMoreInteractions(service)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["invalid", "1-1-1-1-1", "00000000000000000000000000000000"])
+    fun rejectsInvalidIdsForAttemptHistory(value: String) {
+        problem(mvc.perform(get("$path/$value/attempts")).andReturn(), 400, "INVALID_RUN_ID")
+        Mockito.verifyNoInteractions(service)
+    }
+
+    @Test
+    fun reportsInvalidHistoryPaginationAndUnknownRunsSafely() {
+        Mockito.`when`(service.list(0, 0)).thenThrow(InvalidTestRunPaginationException())
+        problem(mvc.perform(get("$path?limit=0")).andReturn(), 400, "INVALID_PAGINATION")
+        Mockito.`when`(service.listAttempts(id, 20, 0)).thenThrow(WebhookTestRunNotFoundException())
+        problem(mvc.perform(get("$path/$id/attempts")).andReturn(), 404, "RUN_NOT_FOUND")
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["{", "{}", "null", "[]", "{\"endpointId\":null}", "{\"endpointId\":{}}", "{\"endpointId\":[]}"])
     fun rejectsMalformedOrMissingInputBeforeExecuting(body: String) {

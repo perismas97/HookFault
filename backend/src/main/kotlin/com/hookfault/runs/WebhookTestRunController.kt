@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import java.net.URI
 import java.util.UUID
@@ -26,7 +27,7 @@ import java.util.UUID
 @RequestMapping("/api/v1/test-runs", produces = [MediaType.APPLICATION_JSON_VALUE])
 @Tag(name = "Test runs", description = "Execute and inspect bounded single-event webhook scenarios.")
 @ApiResponses(
-    ApiResponse(responseCode = "400", description = "Invalid input, run ID, or disallowed stored destination.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
+    ApiResponse(responseCode = "400", description = "Invalid input, run ID, pagination, or disallowed stored destination.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
     ApiResponse(responseCode = "404", description = "Endpoint or run does not exist.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
     ApiResponse(responseCode = "405", description = "Unsupported method.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
     ApiResponse(responseCode = "406", description = "Unsupported response format.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
@@ -44,6 +45,30 @@ class WebhookTestRunController(private val service: WebhookTestRunService) {
         return ResponseEntity.created(URI("/api/v1/test-runs/${run.id}")).cacheControl(CacheControl.noStore()).body(run)
     }
 
+    @GetMapping
+    @Operation(summary = "List test run history", description = "Run metadata, newest first by createdAt descending and ID descending. Does not read event bodies or send webhooks. Offset pagination is not a snapshot across concurrent run creation.")
+    @ApiResponse(responseCode = "200", description = "A bounded page, including empty history.")
+    fun list(
+        @Parameter(description = "Maximum runs per page.", schema = Schema(minimum = "1", maximum = "100", defaultValue = "20"))
+        @RequestParam(name = "limit", defaultValue = "20") limit: Int,
+        @Parameter(description = "Number of runs to skip.", schema = Schema(minimum = "0", defaultValue = "0"))
+        @RequestParam(name = "offset", defaultValue = "0") offset: Int,
+    ): ResponseEntity<WebhookTestRunListResponse> =
+        ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.list(limit, offset))
+
+    @GetMapping("/{id}/attempts")
+    @Operation(summary = "List a run's delivery attempts", description = "Recorded attempts matching this run's event, endpoint, and persisted cap, ordered by attemptNumber ascending. Includes unfinished attempts. A partial page is not the final run result. Never sends or resumes deliveries.")
+    @ApiResponse(responseCode = "200", description = "A bounded page; an existing run without attempts returns an empty items array.")
+    fun listAttempts(
+        @Parameter(description = "Canonical run UUID.", schema = Schema(type = "string", format = "uuid"))
+        @PathVariable("id") value: String,
+        @Parameter(description = "Maximum attempts per page.", schema = Schema(minimum = "1", maximum = "100", defaultValue = "20"))
+        @RequestParam(name = "limit", defaultValue = "20") limit: Int,
+        @Parameter(description = "Number of attempts to skip.", schema = Schema(minimum = "0", defaultValue = "0"))
+        @RequestParam(name = "offset", defaultValue = "0") offset: Int,
+    ): ResponseEntity<TestRunAttemptListResponse> =
+        ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.listAttempts(parseId(value), limit, offset))
+
     @GetMapping("/{id}")
     @Operation(summary = "Inspect a test run", description = "Reads the persisted event and delivery evidence without resending it.")
     @ApiResponse(responseCode = "200", description = "Stored run, including an unfinished run.")
@@ -51,8 +76,12 @@ class WebhookTestRunController(private val service: WebhookTestRunService) {
         @Parameter(description = "Canonical run UUID.", schema = Schema(type = "string", format = "uuid"))
         @PathVariable("id") value: String,
     ): ResponseEntity<WebhookTestRunResponse> {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.get(parseId(value)))
+    }
+
+    private fun parseId(value: String): UUID {
         val id = if (value.length == 36) runCatching { UUID.fromString(value) }.getOrNull() else null
         if (id == null || !id.toString().equals(value, ignoreCase = true)) throw InvalidTestRunIdException()
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.get(id))
+        return id
     }
 }

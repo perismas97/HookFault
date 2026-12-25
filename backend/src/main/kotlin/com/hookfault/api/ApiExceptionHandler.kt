@@ -7,6 +7,7 @@ import com.hookfault.endpoints.InvalidEndpointPaginationException
 import com.hookfault.endpoints.WebhookEndpointNotFoundException
 import com.hookfault.http.WebhookDestinationRejectedException
 import com.hookfault.runs.InvalidTestRunIdException
+import com.hookfault.runs.InvalidTestRunPaginationException
 import com.hookfault.runs.WebhookTestRunNotFoundException
 import com.hookfault.signing.DemoSigningKeyUnavailableException
 import jakarta.servlet.http.HttpServletRequest
@@ -32,7 +33,8 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
     @ExceptionHandler(
         WebhookDestinationRejectedException::class, WebhookEndpointNotFoundException::class,
         InvalidEndpointIdException::class, InvalidEndpointPaginationException::class,
-        InvalidTestRunIdException::class, WebhookTestRunNotFoundException::class, DemoSigningKeyUnavailableException::class,
+        InvalidTestRunIdException::class, InvalidTestRunPaginationException::class,
+        WebhookTestRunNotFoundException::class, DemoSigningKeyUnavailableException::class,
     )
     fun domainError(ex: Exception, request: HttpServletRequest): ResponseEntity<ApiErrorResponse> {
         val problem = when (ex) {

@@ -7,8 +7,8 @@ events, invalid signatures, and temporary delivery failures.
 
 ## Status
 
-The current version supports webhook endpoint registration and paginated
-inspection, synchronous happy-path, duplicate-delivery, invalid-signature, and
+The current version supports webhook endpoint registration, paginated endpoint
+inspection and run/attempt history, synchronous happy-path, duplicate-delivery, invalid-signature, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
@@ -511,6 +511,63 @@ completion. A crash or interrupted wait can leave `IN_PROGRESS` evidence;
 there is no background recovery or restart replay. Reposting the API request
 creates a different run, not a continuation of the old one.
 
+## Inspect Run History
+
+Read previous runs and their delivery attempts without sending another webhook:
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/api/v1/test-runs?limit=20&offset=0` | A page of run summaries, newest first |
+| GET | `/api/v1/test-runs/{id}` | Original event and complete bounded delivery evidence |
+| GET | `/api/v1/test-runs/{id}/attempts?limit=20&offset=0` | A page of that run's recorded attempts, in attempt-number order |
+
+For example, after executing some runs:
+
+```powershell
+$history = Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs?limit=10&offset=0"
+$history.items | Format-Table id, scenario, status, createdAt
+$history.hasMore
+
+if ($history.items.Count -gt 0) {
+    $runId = $history.items[0].id
+    Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$runId"
+
+    $attempts = Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$runId/attempts?limit=2&offset=0"
+    $attempts.items | Format-Table attemptNumber, outcome, httpStatus, failureReason, durationMs
+    $attempts.hasMore
+}
+```
+
+Both page responses contain `items`, `limit`, `offset`, and `hasMore`.
+Attempt pages also include `runId`. Defaults are `limit=20` and `offset=0`;
+limits outside 1-100 or negative offsets return `400`. Non-numeric or
+overflowing parameters return `400` without echoing their rejected values.
+Use the next offset with the same limit to read another page.
+
+Run summaries contain only `id`, `endpointId`, `eventId`, `scenario`, `status`,
+`createdAt`, `completedAt`, `plannedDeliveries`, and `maxAttempts`. They do not
+load event bodies or return endpoint URLs, signing headers, or receiver bodies.
+Use the existing run detail route for the fictional event and final
+`retryOutcome`/`signatureReaction` observations. A partial attempt page is not
+the complete run result and does not derive a verdict from the visible subset.
+
+Run order is `createdAt DESC, id DESC`, with UUIDs breaking timestamp ties.
+Attempt order is `attemptNumber ASC`. Attempt pages match the run's stored
+event ID, endpoint ID, and maximum attempt number, so unrelated records cannot
+be mixed into that run's history. `IN_PROGRESS` runs and unfinished attempts
+remain readable; inspection never resumes them or consumes retries.
+
+An empty collection or a page beyond the end returns `200` with empty `items`.
+A known run without attempts also returns an empty page. An unknown run returns
+`404`, while a non-canonical run UUID returns `400`. Successful history/detail
+responses use `Cache-Control: no-store`.
+
+Each page is read in one SQL statement, including the extra row used to compute
+`hasMore`. Offset pagination is not a frozen snapshot across requests: newly
+created runs or attempts can change later pages, and active run outcomes can
+change while being inspected. Stable ordering does not imply snapshot isolation
+across separate HTTP requests. No signing key is needed to read stored history.
+
 ## Inspect Webhook Endpoints
 
 | Method | Path | Result |
@@ -915,6 +972,12 @@ bytes, attempts, lifecycle, and scenario behavior. Earlier migrations remain
 unchanged. Retry inspection uses the persisted cap rather than hiding attempts
 beyond the initial delivery.
 
+`V7__index_test_run_history.sql` adds the `(created_at DESC, id DESC)` index for
+run-history pagination. It preserves existing events, run states, attempts,
+and the published V1-V6 migrations. Attempt pages use the existing unique
+run/event/endpoint/attempt-number index and read parent existence and page
+contents in one statement.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -926,7 +989,7 @@ With Docker Desktop running, execute from the repository root:
 Run and scenario tests can also be selected explicitly:
 
 ```powershell
-.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,InvalidSignatureScenarioTest,TransientFailureScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest" test
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=DuplicateDeliveryScenarioTest,InvalidSignatureScenarioTest,TransientFailureScenarioTest,WebhookTestRunControllerTest,WebhookTestRunServiceTest,WebhookTestRunRepositoryTest,WebhookTestRunHttpTest,WebhookTestRunHistoryTest" test
 ```
 
 They cover the real registration/run/inspection HTTP flow against PostgreSQL
@@ -946,6 +1009,13 @@ permanent rejection, transport failure classification, cancellation, storage
 failures, concurrent run isolation, in-progress inspection, original signed
 body bytes, and V5 migration upgrades. Real HTTP tests verify recovery after
 a timeout and that inspection never triggers another send.
+
+History tests cover default/maximum page sizes, timestamp ties, multiple pages,
+empty versus unknown runs, retries beyond the initial attempt, unfinished
+evidence, record isolation, safe parameter errors, live OpenAPI schemas, and
+V6 migration upgrades. They also check that history reads neither deliver
+webhooks nor change run/attempt records, and avoid deserializing stored event
+bodies in metadata and attempt pages.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the
