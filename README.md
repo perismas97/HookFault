@@ -9,6 +9,7 @@ events, invalid signatures, and temporary delivery failures.
 
 The current version supports webhook endpoint registration, paginated endpoint
 inspection and run/attempt history, explicit live receiver-effect verification,
+stored evidence-based reliability reports,
 synchronous happy-path, duplicate-delivery, invalid-signature, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
@@ -632,6 +633,75 @@ After a receiver reset, a new check can change `MATCH` to `MISMATCH` without
 changing the original HTTP outcome. `checkedAt` describes when this observation
 was made; verification does not reconstruct deleted receiver state.
 
+## Reliability Reports
+
+Generate a report for an existing run, capturing its delivery records and one
+bounded live receiver inspection:
+
+```powershell
+$report = Invoke-RestMethod -Method Post `
+    "http://127.0.0.1:8080/api/v1/test-runs/$($run.id)/reports"
+$report | Select-Object id, runId, generatedAt, ruleVersion, verdict
+$report.checks | Format-Table code, verdict, reason, detail -Wrap
+```
+
+The API returns `201 Created` with a `Location` pointing to the stored report.
+`FAIL` and `UNVERIFIED` are valid report conclusions, not API errors. Each POST
+creates a new report ID; it does not send another webhook, resume retries, or
+reset the receiver. An unfinished run can be reported, but incomplete checks
+remain `UNVERIFIED`.
+
+Rule version 1 evaluates two checks:
+
+| Check | Evidence required for `PASS` |
+| --- | --- |
+| `DELIVERY_EXPECTATION` | Complete successful HTTP responses for every planned happy-path/duplicate delivery, a final successful response within the transient retry policy, or a complete HTTP 401 for the invalid-signature scenario |
+| `RECEIVER_EFFECTS` | Both receiver counters equal the scenario target: one processed event and notification, or zero of each for invalid signatures |
+
+The overall verdict is `FAIL` if either check has a confirmed contradiction,
+`PASS` only if both checks pass, and `UNVERIFIED` otherwise. A complete unexpected
+HTTP response or an observed counter mismatch supplies failure evidence.
+Transport failures, unavailable/unsupported receiver inspection, and incomplete
+or inconsistent delivery records do not establish success. An unrelated error
+such as HTTP 500 does not prove that an invalid signature was rejected correctly.
+
+For example, three accepted duplicate deliveries with one notification yield
+`PASS`; three notifications yield `FAIL`, even though all requests returned
+success. A sender timeout with one observed notification remains `UNVERIFIED`
+because the HTTP delivery check is not confirmed. These rules compare evidence,
+not the receiver's SAFE/BROKEN label.
+
+Each check includes a stable reason, a plain-language explanation, and references
+to the captured attempt IDs or observation timestamp. The report stores run,
+endpoint, and event IDs; attempt outcomes, statuses, durations, and timestamps;
+expected/observed counters and receiver mode; and the observation's availability
+reason. It excludes payloads, destination URLs, response bodies, and signing
+material. Snapshots are limited to 64 KiB and persisted with the policy version
+in Flyway migration V8.
+
+Read a stored report or list its run's reports without contacting the receiver:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/reliability-reports/$($report.id)"
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/test-runs/$($run.id)/reports?limit=20&offset=0"
+```
+
+Report reads return their original evidence and conclusions, not a new inspection
+or a reinterpretation under current policy. A later receiver reset or outage
+does not rewrite an earlier report; a new POST captures the new state. History
+contains metadata only, ordered by `generatedAt DESC, id DESC`, with `limit`
+1-100 (default 20), non-negative `offset`, and `hasMore`. An existing run with
+no reports has an empty history; unknown runs/reports return `404`. Responses
+use `Cache-Control: no-store`. Offset pages are not a frozen snapshot during
+concurrent report creation.
+
+Verdicts apply to this local scenario's captured evidence. Receiver counters
+are self-reported at inspection time, not an independent audit or a guarantee
+about production behavior or cryptographic security. An HTTP 401 plus zero
+effects matches the invalid-signature scenario's observable expectations;
+it does not prove the internal cause of rejection. Resets or other changes
+before inspection affect what a newly generated report observes.
+
 ## Inspect Webhook Endpoints
 
 | Method | Path | Result |
@@ -1044,6 +1114,11 @@ and the published V1-V6 migrations. Attempt pages use the existing unique
 run/event/endpoint/attempt-number index and read parent existence and page
 contents in one statement.
 
+`V8__create_reliability_reports.sql` adds bounded JSON evidence snapshots with
+a run foreign key, policy version, stored verdict, and a
+`(run_id, generated_at DESC, id DESC)` history index. Existing events, run
+states, attempts, and published migrations are unchanged.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -1095,6 +1170,19 @@ redirect rejection, complete-response deadlines, byte limits, and network errors
 `ReceiverEffectVerificationHttpTest` requires Docker and verifies the live API,
 unchanged stored evidence, reset-sensitive observations, and no inspection from
 ordinary GETs. Receiver tests check the protocol header in both modes.
+
+Report policy and service tests run without Docker:
+
+```powershell
+.\backend\mvnw.cmd -f backend/pom.xml "-Dtest=ReliabilityReportPolicyTest,ReliabilityReportServiceTest" test
+```
+
+They cover verdict precedence, accepted-but-duplicated effects, invalid-signature
+expectations, bounded retry recovery, transport uncertainty, incomplete evidence,
+and read/write behavior. `ReliabilityReportHttpTest` requires Docker and verifies
+real PostgreSQL snapshots, unchanged delivery records, reset-sensitive new
+reports versus immutable old reports, pagination and timestamp ties, safe API
+errors, OpenAPI schemas, and V7 upgrades with storage constraints.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

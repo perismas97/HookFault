@@ -162,7 +162,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
                 attempt, endpoint, UUID.randomUUID(), UUID.randomUUID())
             val before = jdbc.queryForMap("select * from $schema.webhook_delivery_attempts where id = ?", attempt)
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(5)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(6)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForMap("select * from $schema.webhook_delivery_attempts where id = ?", attempt)).isEqualTo(before)
             assertThat(jdbc.queryForObject("select count(*) from $schema.webhook_endpoints where id = ?", Long::class.java, endpoint)).isEqualTo(1)
@@ -189,7 +189,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
             jdbc.update("update $schema.webhook_test_runs set status = 'HTTP_ACCEPTED', completed_at = CURRENT_TIMESTAMP where id = ?", id)
             val before = jdbc.queryForMap("select id, endpoint_id, scenario, status, created_at, completed_at, event_id from $schema.webhook_test_runs where id = ?", id)
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(4)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(5)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForMap("select id, endpoint_id, scenario, status, created_at, completed_at, event_id from $schema.webhook_test_runs where id = ?", id)).isEqualTo(before)
             assertThat(jdbc.queryForObject("select planned_deliveries from $schema.webhook_test_runs where id = ?", Int::class.java, id)).isEqualTo(1)
@@ -241,7 +241,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
             }
             val before = jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(4)
             assertThat(upgrade.validateWithResult().validationSuccessful).isTrue()
             assertThat(jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")).isEqualTo(before)
             fixtures.values.forEach { event ->
@@ -323,7 +323,7 @@ class WebhookTestRunRepositoryTest @Autowired constructor(
             }
             val before = jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")
             val upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(2)
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(3)
             upgrade.validate()
             assertThat(jdbc.queryForList("select $columns from $schema.webhook_test_runs order by id")).isEqualTo(before)
             for ((scenario, event) in fixtures) {

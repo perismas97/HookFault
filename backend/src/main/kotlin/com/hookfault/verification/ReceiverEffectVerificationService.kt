@@ -4,6 +4,7 @@ import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.endpoints.WebhookEndpointService
 import com.hookfault.runs.WebhookTestRunNotFoundException
 import com.hookfault.runs.WebhookTestRunRepository
+import com.hookfault.runs.WebhookTestRunResponse
 import com.hookfault.runs.WebhookTestRunStatus
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
@@ -21,6 +22,12 @@ class ReceiverEffectVerificationService(
     @Throws(InterruptedException::class)
     fun verify(id: UUID): ReceiverEffectVerification {
         val run = runs.findById(id) ?: throw WebhookTestRunNotFoundException()
+        return verify(run)
+    }
+
+    @Transactional(propagation = Propagation.NEVER)
+    @Throws(InterruptedException::class)
+    fun verify(run: WebhookTestRunResponse): ReceiverEffectVerification {
         val expected = when (run.scenario) {
             "INVALID_SIGNATURE" -> ExpectedReceiverEffects(0, 0)
             "HAPPY_PATH", "DUPLICATE_DELIVERY", "TRANSIENT_FAILURE" -> ExpectedReceiverEffects(1, 1)

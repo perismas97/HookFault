@@ -645,7 +645,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
     fun documentsTheLiveRunApiAndItsSafeResponseShape() {
         val doc = mapper.readTree(get("/v3/api-docs").body())
         val paths = doc.path("paths")
-        assertThat(paths.size()).isEqualTo(6)
+        assertThat(paths.size()).isEqualTo(8)
         assertThat(paths.has("/api/v1/test-runs/{id}/verify-effects")).isTrue()
         assertThat(paths.has("/api/v1/test-runs/{id}")).isTrue()
         assertThat(paths.has("/api/v1/test-runs/{id}/attempts")).isTrue()

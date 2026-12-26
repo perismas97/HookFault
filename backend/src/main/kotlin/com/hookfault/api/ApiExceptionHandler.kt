@@ -10,6 +10,8 @@ import com.hookfault.runs.InvalidTestRunIdException
 import com.hookfault.runs.InvalidTestRunPaginationException
 import com.hookfault.runs.WebhookTestRunNotFoundException
 import com.hookfault.signing.DemoSigningKeyUnavailableException
+import com.hookfault.reports.InvalidReportIdException
+import com.hookfault.reports.ReliabilityReportNotFoundException
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.LoggerFactory
 import org.springframework.beans.TypeMismatchException
@@ -35,9 +37,16 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
         InvalidEndpointIdException::class, InvalidEndpointPaginationException::class,
         InvalidTestRunIdException::class, InvalidTestRunPaginationException::class,
         WebhookTestRunNotFoundException::class, DemoSigningKeyUnavailableException::class,
+        InvalidReportIdException::class, ReliabilityReportNotFoundException::class,
     )
     fun domainError(ex: Exception, request: HttpServletRequest): ResponseEntity<ApiErrorResponse> {
         val problem = when (ex) {
+            is InvalidReportIdException -> ApiProblems.create(
+                HttpStatus.BAD_REQUEST, "INVALID_REPORT_ID", "Use a report ID in canonical UUID format.", request.requestURI,
+            )
+            is ReliabilityReportNotFoundException -> ApiProblems.create(
+                HttpStatus.NOT_FOUND, "REPORT_NOT_FOUND", "No reliability report exists with this ID.", request.requestURI,
+            )
             is WebhookDestinationRejectedException -> ApiProblems.create(
                 HttpStatus.BAD_REQUEST, "DESTINATION_NOT_ALLOWED", "Use a configured local webhook origin.", request.requestURI,
             )
