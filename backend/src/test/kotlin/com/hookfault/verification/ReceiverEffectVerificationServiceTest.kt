@@ -126,4 +126,15 @@ class ReceiverEffectVerificationServiceTest {
         assertThatThrownBy { service.verify(id) }.isInstanceOf(WebhookTestRunNotFoundException::class.java)
         Mockito.verifyNoInteractions(endpoints, receiver)
     }
+
+    @ParameterizedTest
+    @EnumSource(value = WebhookTestRunStatus::class, names = ["TIMED_OUT", "INTERRUPTED"])
+    fun stoppedRunsDoNotTurnMissingOrLateEffectsIntoConsumerFailures(status: WebhookTestRunStatus) {
+        run = run.copy(status = status)
+        val result = service.verify(id)
+        assertThat(result.status).isEqualTo(EffectVerificationStatus.UNVERIFIED)
+        assertThat(result.reason).isEqualTo(EffectVerificationReason.EXECUTION_NOT_COMPLETED)
+        assertThat(result.observed).isNull()
+        Mockito.verifyNoInteractions(endpoints, receiver)
+    }
 }

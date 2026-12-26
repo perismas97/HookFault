@@ -41,6 +41,9 @@ class ReceiverEffectVerificationService(
                     else -> EffectVerificationStatus.UNVERIFIED
                 }, reason, expected, observed, httpStatus)
         if (expected == null) return result(EffectVerificationReason.UNSUPPORTED_SCENARIO)
+        if (run.status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) {
+            return result(EffectVerificationReason.EXECUTION_NOT_COMPLETED)
+        }
         if (run.status == WebhookTestRunStatus.IN_PROGRESS || run.attempts.any { it.outcome == WebhookAttemptOutcome.IN_PROGRESS }) {
             return result(EffectVerificationReason.RUN_IN_PROGRESS)
         }

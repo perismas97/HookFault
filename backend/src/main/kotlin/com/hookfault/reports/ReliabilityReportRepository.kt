@@ -20,7 +20,7 @@ class ReliabilityReportRepository(private val jdbc: JdbcTemplate, mapper: Object
         val verdict = ReportVerdict.valueOf(row.getString("verdict"))
         val content = reader.readValue<ReliabilityReportContent>(row.getString("content"))
         validate(runId, verdict, content)
-        check(version == REPORT_RULE_VERSION) { "Unsupported stored report rule version" }
+        check(version in 1..REPORT_RULE_VERSION) { "Unsupported stored report rule version" }
         ReliabilityReport(id, runId, row.getObject("generated_at", OffsetDateTime::class.java).toInstant(), version,
             verdict, content.checks, content.delivery, content.effects)
     }
@@ -31,9 +31,9 @@ class ReliabilityReportRepository(private val jdbc: JdbcTemplate, mapper: Object
         val json = writer.writeValueAsString(content)
         require(json.toByteArray(Charsets.UTF_8).size <= MAX_REPORT_BYTES) { "Report exceeds the snapshot byte limit" }
         return checkNotNull(jdbc.queryForObject(
-            """insert into webhook_reliability_reports (id, run_id, verdict, content) values (?, ?, ?, ?::jsonb)
+            """insert into webhook_reliability_reports (id, run_id, verdict, content, rule_version) values (?, ?, ?, ?::jsonb, ?)
                 returning id, run_id, generated_at, rule_version, verdict, content""", reportMapper,
-            id, runId, verdict.name, json,
+            id, runId, verdict.name, json, REPORT_RULE_VERSION,
         ))
     }
 

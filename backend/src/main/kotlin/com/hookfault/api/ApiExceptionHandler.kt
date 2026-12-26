@@ -12,6 +12,8 @@ import com.hookfault.runs.WebhookTestRunNotFoundException
 import com.hookfault.signing.DemoSigningKeyUnavailableException
 import com.hookfault.reports.InvalidReportIdException
 import com.hookfault.reports.ReliabilityReportNotFoundException
+import com.hookfault.execution.RunCapacityExceededException
+import com.hookfault.execution.RunDeadlineExceededException
 import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.LoggerFactory
 import org.springframework.beans.TypeMismatchException
@@ -38,9 +40,16 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
         InvalidTestRunIdException::class, InvalidTestRunPaginationException::class,
         WebhookTestRunNotFoundException::class, DemoSigningKeyUnavailableException::class,
         InvalidReportIdException::class, ReliabilityReportNotFoundException::class,
+        RunCapacityExceededException::class, RunDeadlineExceededException::class,
     )
     fun domainError(ex: Exception, request: HttpServletRequest): ResponseEntity<ApiErrorResponse> {
         val problem = when (ex) {
+            is RunCapacityExceededException -> ApiProblems.create(
+                HttpStatus.TOO_MANY_REQUESTS, "RUN_CAPACITY_EXCEEDED", "All local execution slots are busy. Retry later; no run was created.", request.requestURI,
+            )
+            is RunDeadlineExceededException -> ApiProblems.create(
+                HttpStatus.REQUEST_TIMEOUT, "RUN_DEADLINE_EXCEEDED", "The execution budget expired before a run could be persisted.", request.requestURI,
+            )
             is InvalidReportIdException -> ApiProblems.create(
                 HttpStatus.BAD_REQUEST, "INVALID_REPORT_ID", "Use a report ID in canonical UUID format.", request.requestURI,
             )
@@ -69,7 +78,9 @@ class ApiExceptionHandler : ResponseEntityExceptionHandler() {
                 HttpStatus.BAD_REQUEST, "INVALID_PAGINATION", "Use limit between 1 and 100 and a non-negative offset.", request.requestURI,
             )
         }
-        return ResponseEntity.status(problem.status).contentType(MediaType.APPLICATION_PROBLEM_JSON).body(problem)
+        val response = ResponseEntity.status(problem.status).contentType(MediaType.APPLICATION_PROBLEM_JSON)
+        if (ex is RunCapacityExceededException) response.header(HttpHeaders.RETRY_AFTER, "1")
+        return response.body(problem)
     }
 
     override fun handleExceptionInternal(

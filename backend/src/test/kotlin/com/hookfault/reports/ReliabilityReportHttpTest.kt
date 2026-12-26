@@ -123,7 +123,7 @@ class ReliabilityReportHttpTest @Autowired constructor(
         val attemptsBefore = jdbc.queryForList("select * from webhook_delivery_attempts where run_id = ?", id)
         val report = generate(id)
         assertThat(report.path("verdict").asString()).isEqualTo("PASS")
-        assertThat(report.path("ruleVersion").asInt()).isEqualTo(1)
+        assertThat(report.path("ruleVersion").asInt()).isEqualTo(2)
         assertThat(report.path("checks").size()).isEqualTo(2)
         assertThat(report.path("delivery").path("attempts").size()).isEqualTo(1)
         assertThat(report.path("effects").path("checkedAt").isString).isTrue()
@@ -265,10 +265,10 @@ class ReliabilityReportHttpTest @Autowired constructor(
             jdbc.update("insert into $schema.webhook_test_runs (id, endpoint_id, event_id, event_body) values (?, ?, ?, ?)", run, endpoint, event.envelope.id, event.bodyBytes())
             val before = jdbc.queryForMap("select * from $schema.webhook_test_runs")
             val latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(latest.migrate().migrationsExecuted).isEqualTo(1)
+            assertThat(latest.migrate().migrationsExecuted).isEqualTo(2)
             latest.validate()
             assertThat(latest.migrate().migrationsExecuted).isZero()
-            assertThat(jdbc.queryForMap("select * from $schema.webhook_test_runs")).usingRecursiveComparison().isEqualTo(before)
+            assertThat(jdbc.queryForMap("select * from $schema.webhook_test_runs").filterKeys { it in before.keys }).usingRecursiveComparison().isEqualTo(before)
             assertThat(jdbc.queryForObject("select indexdef from pg_indexes where schemaname = ? and indexname = ?", String::class.java,
                 schema, "webhook_reliability_reports_run_history_idx")).contains("(run_id, generated_at DESC, id DESC)")
             fun insert(runId: UUID = run, verdict: String = "PASS", content: String = "{}", version: Int = 1) =

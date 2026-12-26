@@ -147,4 +147,15 @@ class ReliabilityReportPolicyTest {
         assertThat(reportVerdict(policy.evaluate(run, reportEffects(run, 2)).checks)).isEqualTo(ReportVerdict.FAIL)
         assertThat(reportVerdict(emptyList())).isEqualTo(ReportVerdict.UNVERIFIED)
     }
+
+    @ParameterizedTest
+    @EnumSource(value = WebhookTestRunStatus::class, names = ["TIMED_OUT", "INTERRUPTED"])
+    fun incompleteExecutionHasExplicitUnverifiedChecksAndRetainsItsBudget(status: WebhookTestRunStatus) {
+        val run = reportRun().copy(status = status, executionTimeoutMs = 800)
+        val content = policy.evaluate(run, reportEffects(run, 0))
+        assertThat(reportVerdict(content.checks)).isEqualTo(ReportVerdict.UNVERIFIED)
+        assertThat(content.checks.map { it.reason }).containsOnly(ReportReason.EXECUTION_NOT_COMPLETED)
+        assertThat(content.delivery.executionTimeoutMs).isEqualTo(800)
+        assertThat(content.delivery.attempts).isEqualTo(run.attempts)
+    }
 }

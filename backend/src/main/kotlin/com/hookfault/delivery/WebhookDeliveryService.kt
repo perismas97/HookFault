@@ -4,6 +4,8 @@ import com.hookfault.endpoints.WebhookEndpointService
 import com.hookfault.http.MAX_JSON_REQUEST_BYTES
 import com.hookfault.http.WebhookDestinationPolicy
 import com.hookfault.signing.SignedWebhookEvent
+import com.hookfault.execution.RunDeadlineExceededException
+import com.hookfault.execution.RunExecutionBudget
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
@@ -20,17 +22,32 @@ class WebhookDeliveryService(
     @Transactional(propagation = Propagation.NEVER)
     @Throws(InterruptedException::class)
     fun deliver(endpointId: UUID, event: SignedWebhookEvent, attemptNumber: Int): WebhookDeliveryAttempt {
+        return deliverInternal(endpointId, event, attemptNumber, null)
+    }
+
+    @Transactional(propagation = Propagation.NEVER)
+    @Throws(InterruptedException::class)
+    fun deliverWithinBudget(endpointId: UUID, event: SignedWebhookEvent, attemptNumber: Int, budget: RunExecutionBudget): WebhookDeliveryAttempt {
+        budget.check()
+        return deliverInternal(endpointId, event, attemptNumber, budget)
+    }
+
+    private fun deliverInternal(endpointId: UUID, event: SignedWebhookEvent, attemptNumber: Int, budget: RunExecutionBudget?): WebhookDeliveryAttempt {
         require(attemptNumber > 0) { "Attempt number must be positive" }
         require(event.event.size <= MAX_JSON_REQUEST_BYTES) { "Webhook payload must not exceed $MAX_JSON_REQUEST_BYTES bytes" }
         val endpoint = endpoints.get(endpointId)
         destinations.requireAllowed(endpoint.url)
+        budget?.check()
 
         // With no surrounding transaction, this insert commits before any HTTP side effect.
         val envelope = event.event.envelope
         val attempt = attempts.start(UUID.randomUUID(), endpoint.id, envelope.runId, envelope.id, attemptNumber)
         val started = System.nanoTime()
         val result = try {
-            client.deliver(endpoint.url, event)
+            if (budget == null) client.deliver(endpoint.url, event) else client.deliverWithinBudget(endpoint.url, event, budget)
+        } catch (error: RunDeadlineExceededException) {
+            attempts.complete(attempt.id, elapsedMillis(started), null, WebhookAttemptFailure.TIMEOUT)
+            throw error
         } catch (error: InterruptedException) {
             recordFailureAndRethrow(attempt.id, started, WebhookAttemptFailure.INTERRUPTED, error)
         } catch (error: Exception) {

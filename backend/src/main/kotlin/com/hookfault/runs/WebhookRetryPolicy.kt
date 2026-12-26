@@ -27,7 +27,7 @@ class WebhookRetryDelay {
     @Throws(InterruptedException::class)
     fun pause(duration: Duration) {
         try {
-            Thread.sleep(duration.toMillis())
+            Thread.sleep(duration)
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
             throw error

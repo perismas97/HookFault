@@ -278,7 +278,7 @@ class WebhookTestRunHistoryTest @Autowired constructor(
             val runBefore = jdbc.queryForMap("select $columns from $schema.webhook_test_runs")
             val attemptBefore = jdbc.queryForMap("select * from $schema.webhook_delivery_attempts")
             val latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(latest.migrate().migrationsExecuted).isEqualTo(2)
+            assertThat(latest.migrate().migrationsExecuted).isEqualTo(3)
             latest.validate()
             assertThat(jdbc.queryForMap("select $columns from $schema.webhook_test_runs")).isEqualTo(runBefore)
             assertThat(jdbc.queryForMap("select * from $schema.webhook_delivery_attempts")).isEqualTo(attemptBefore)

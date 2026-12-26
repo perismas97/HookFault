@@ -212,7 +212,7 @@ class TransientFailureScenarioTest {
                 .isInstanceOf(InterruptedException::class.java)
             assertThat(Thread.currentThread().isInterrupted).isTrue()
             assertThat(sent).hasSize(1)
-            assertThat(finished).isNull()
+            assertThat(finished).isEqualTo(WebhookTestRunStatus.INTERRUPTED)
         } finally {
             Thread.interrupted()
         }

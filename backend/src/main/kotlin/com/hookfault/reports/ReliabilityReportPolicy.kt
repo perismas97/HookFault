@@ -19,10 +19,13 @@ class ReliabilityReportPolicy {
         fun check(verdict: ReportVerdict, reason: ReportReason, detail: String) = ReliabilityCheck(
             ReportCheckCode.DELIVERY_EXPECTATION, verdict, reason, detail, attempts.map { it.id }, null)
         fun unknown(reason: ReportReason, detail: String) = check(ReportVerdict.UNVERIFIED, reason, detail)
+        if (run.status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) {
+            return unknown(ReportReason.EXECUTION_NOT_COMPLETED, "Execution stopped at its time limit or was interrupted; the recorded attempts are partial evidence, not a completed scenario.")
+        }
         val count = when (run.scenario) {
             "HAPPY_PATH", "INVALID_SIGNATURE", "TRANSIENT_FAILURE" -> 1
             "DUPLICATE_DELIVERY" -> 3
-            else -> return unknown(ReportReason.UNSUPPORTED_SCENARIO, "Rule version 1 does not define this scenario.")
+            else -> return unknown(ReportReason.UNSUPPORTED_SCENARIO, "This rule version does not define the scenario.")
         }
         val maximum = if (run.scenario == "TRANSIENT_FAILURE") 3 else count
         if (run.plannedDeliveries != count || run.maxAttempts != maximum || attempts.size > maximum ||
@@ -44,7 +47,7 @@ class ReliabilityReportPolicy {
             return unknown(ReportReason.INCONSISTENT_RUN_EVIDENCE, "Terminal delivery fields contradict their recorded outcome.")
         }
         if (run.scenario == "TRANSIENT_FAILURE" && attempts.dropLast(1).any { !retryableV1(it) }) {
-            return unknown(ReportReason.INCONSISTENT_RUN_EVIDENCE, "A retry followed an outcome that rule version 1 does not retry.")
+            return unknown(ReportReason.INCONSISTENT_RUN_EVIDENCE, "A retry followed an outcome that this rule version does not retry.")
         }
         val accepted = if (run.scenario == "TRANSIENT_FAILURE") accepted(attempts.last()) else attempts.all { accepted(it) }
         if ((run.status == WebhookTestRunStatus.HTTP_ACCEPTED) != accepted) {
@@ -84,6 +87,10 @@ class ReliabilityReportPolicy {
             else -> null
         }
         val actual = effects.observed
+        if (run.status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) {
+            return ReliabilityCheck(ReportCheckCode.RECEIVER_EFFECTS, ReportVerdict.UNVERIFIED, ReportReason.EXECUTION_NOT_COMPLETED,
+                "A stopped scenario is not checked against complete-scenario effect targets; receiver effects may still occur after the sender stops.", emptyList(), effects.checkedAt)
+        }
         val measured = actual != null && target != null && effects.inspectionHttpStatus == 200 && actual.runId == run.id &&
             actual.processedEventCount >= 0 && actual.welcomeNotificationCount >= 0 &&
             effects.expected?.processedEventCount == target && effects.expected.welcomeNotificationCount == target

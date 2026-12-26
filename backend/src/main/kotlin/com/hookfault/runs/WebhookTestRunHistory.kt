@@ -1,5 +1,6 @@
 package com.hookfault.runs
 
+import com.fasterxml.jackson.annotation.JsonInclude
 import io.swagger.v3.oas.annotations.media.Schema
 import java.time.Instant
 import java.util.UUID
@@ -19,6 +20,8 @@ data class WebhookTestRunSummary(
     val completedAt: Instant?,
     val plannedDeliveries: Int,
     val maxAttempts: Int,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val executionTimeoutMs: Long? = null,
 )
 
 data class WebhookTestRunListResponse(

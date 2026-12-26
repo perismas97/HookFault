@@ -6,6 +6,10 @@ import com.hookfault.endpoints.WebhookEndpointService
 import com.hookfault.events.WebhookEventFactory
 import com.hookfault.events.WebhookEventSerializer
 import com.hookfault.events.SerializedWebhookEvent
+import com.hookfault.execution.RunDeadlineExceededException
+import com.hookfault.execution.RunExecutionBudget
+import com.hookfault.execution.RunExecutionLimiter
+import com.hookfault.execution.RunExecutionProperties
 import com.hookfault.http.WebhookDestinationPolicy
 import com.hookfault.signing.SignedWebhookEvent
 import com.hookfault.signing.WebhookEventSigner
@@ -25,48 +29,69 @@ class WebhookTestRunService(
     private val delivery: WebhookDeliveryService,
     private val runs: WebhookTestRunRepository,
     private val retryDelay: WebhookRetryDelay,
+    private val execution: RunExecutionLimiter = RunExecutionLimiter(RunExecutionProperties()),
 ) {
     @Transactional(propagation = Propagation.NEVER)
     @Throws(InterruptedException::class)
-    fun execute(endpointId: UUID, scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH): WebhookTestRunResponse {
+    fun execute(endpointId: UUID, scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH): WebhookTestRunResponse = execution.execute { budget ->
+        budget.check()
         val endpoint = endpoints.get(endpointId)
+        budget.check()
         destinations.requireAllowed(endpoint.url)
         val id = UUID.randomUUID()
         val event = serializer.serialize(events.userCreated(id, UUID.randomUUID()))
         val firstSigned = signer.sign(event, Instant.now())
-        runs.create(id, endpoint.id, event, scenario)
-        val accepted = if (scenario == WebhookTestScenario.TRANSIENT_FAILURE) {
-            deliverWithRetries(endpoint.id, event, firstSigned)
-        } else {
-            deliverPlanned(endpoint.id, event, firstSigned, scenario)
+        budget.check()
+        runs.create(id, endpoint.id, event, scenario, budget.timeoutMs)
+        try {
+            val accepted = if (scenario == WebhookTestScenario.TRANSIENT_FAILURE) {
+                deliverWithRetries(endpoint.id, event, firstSigned, budget)
+            } else {
+                deliverPlanned(endpoint.id, event, firstSigned, scenario, budget)
+            }
+            budget.check()
+            runs.finish(id, if (accepted) WebhookTestRunStatus.HTTP_ACCEPTED else WebhookTestRunStatus.FAILED)
+        } catch (_: RunDeadlineExceededException) {
+            runs.finish(id, WebhookTestRunStatus.TIMED_OUT)
+        } catch (error: InterruptedException) {
+            // Record cooperative cancellation with JDBC before restoring the caller's interrupt flag.
+            Thread.interrupted()
+            try {
+                try { runs.finish(id, WebhookTestRunStatus.INTERRUPTED) }
+                catch (persistenceError: Exception) { error.addSuppressed(persistenceError) }
+            } finally { Thread.currentThread().interrupt() }
+            throw error
         }
-        runs.finish(id, if (accepted) WebhookTestRunStatus.HTTP_ACCEPTED else WebhookTestRunStatus.FAILED)
-        return get(id)
+        get(id)
     }
 
     private fun deliverPlanned(
         endpointId: UUID, event: SerializedWebhookEvent, firstSigned: SignedWebhookEvent, scenario: WebhookTestScenario,
+        budget: RunExecutionBudget,
     ): Boolean {
         var accepted = true
         for (number in 1..scenario.plannedDeliveries) {
+            budget.check()
             val signed = if (number == 1) firstSigned else signer.sign(event, Instant.now())
             val outbound = if (scenario == WebhookTestScenario.INVALID_SIGNATURE) corruptSignature(signed) else signed
-            val attempt = delivery.deliver(endpointId, outbound, number)
+            val attempt = delivery.deliverWithinBudget(endpointId, outbound, number, budget)
+            budget.check()
             if (attempt.outcome != WebhookAttemptOutcome.HTTP_RESPONSE || attempt.httpStatus !in 200..299) accepted = false
         }
         return accepted
     }
 
-    private fun deliverWithRetries(endpointId: UUID, event: SerializedWebhookEvent, firstSigned: SignedWebhookEvent): Boolean {
+    private fun deliverWithRetries(endpointId: UUID, event: SerializedWebhookEvent, firstSigned: SignedWebhookEvent, budget: RunExecutionBudget): Boolean {
         for (number in 1..WebhookRetryPolicy.MAX_ATTEMPTS) {
-            if (Thread.currentThread().isInterrupted) throw InterruptedException("Test run interrupted")
+            budget.check()
             val signed = if (number == 1) firstSigned else signer.sign(event, Instant.now())
-            val attempt = delivery.deliver(endpointId, signed, number)
+            val attempt = delivery.deliverWithinBudget(endpointId, signed, number, budget)
+            budget.check()
             if (attempt.outcome == WebhookAttemptOutcome.HTTP_RESPONSE && attempt.httpStatus in 200..299) return true
             if (number == WebhookRetryPolicy.MAX_ATTEMPTS ||
                 !WebhookRetryPolicy.isRetryable(attempt.outcome, attempt.httpStatus, attempt.failureReason)) return false
             // Neither the HTTP call nor this bounded wait runs inside a database transaction.
-            retryDelay.pause(WebhookRetryPolicy.delayAfter(number))
+            retryDelay.pause(budget.cap(WebhookRetryPolicy.delayAfter(number)))
         }
         error("Retry limit must be positive")
     }

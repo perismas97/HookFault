@@ -1,5 +1,6 @@
 package com.hookfault.reports
 
+import com.fasterxml.jackson.annotation.JsonInclude
 import com.hookfault.runs.TestRunAttemptResponse
 import com.hookfault.runs.WebhookTestRunResponse
 import com.hookfault.runs.WebhookTestRunStatus
@@ -8,7 +9,7 @@ import io.swagger.v3.oas.annotations.media.Schema
 import java.time.Instant
 import java.util.UUID
 
-internal const val REPORT_RULE_VERSION = 1
+internal const val REPORT_RULE_VERSION = 2
 internal const val MAX_REPORT_BYTES = 64 * 1024
 enum class ReportVerdict { PASS, FAIL, UNVERIFIED }
 enum class ReportCheckCode { DELIVERY_EXPECTATION, RECEIVER_EFFECTS }
@@ -17,6 +18,7 @@ enum class ReportReason {
     UNEXPECTED_HTTP_RESPONSE, UNEXPECTED_SIGNATURE_ACCEPTANCE, DELIVERY_NOT_CONFIRMED,
     INCOMPLETE_DELIVERY_EVIDENCE, UNSUPPORTED_SCENARIO, INCONSISTENT_RUN_EVIDENCE,
     EXPECTED_EFFECTS_OBSERVED, UNEXPECTED_EFFECTS_OBSERVED, RECEIVER_OBSERVATION_UNAVAILABLE,
+    EXECUTION_NOT_COMPLETED,
 }
 
 class ReliabilityReportNotFoundException : RuntimeException("Reliability report not found")
@@ -42,10 +44,12 @@ data class ReportDeliveryEvidence(
     val plannedDeliveries: Int,
     val maxAttempts: Int,
     val attempts: List<TestRunAttemptResponse>,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val executionTimeoutMs: Long? = null,
 ) {
     companion object {
         fun from(run: WebhookTestRunResponse) = ReportDeliveryEvidence(run.id, run.endpointId, run.event.id,
-            run.scenario, run.status, run.createdAt, run.completedAt, run.plannedDeliveries, run.maxAttempts, run.attempts.toList())
+            run.scenario, run.status, run.createdAt, run.completedAt, run.plannedDeliveries, run.maxAttempts, run.attempts.toList(), run.executionTimeoutMs)
     }
 }
 

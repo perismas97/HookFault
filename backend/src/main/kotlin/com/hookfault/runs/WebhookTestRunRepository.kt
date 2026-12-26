@@ -29,15 +29,17 @@ class WebhookTestRunRepository(private val jdbc: JdbcTemplate, mapper: ObjectMap
             attempt = mapAttempt(row),
             plannedDeliveries = row.getInt("planned_deliveries"),
             maxAttempts = row.getInt("max_attempts"),
+            executionTimeoutMs = row.getObject("execution_timeout_ms", Long::class.javaObjectType),
         )
     }
 
     @Transactional
-    fun create(id: UUID, endpointId: UUID, event: SerializedWebhookEvent, scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH) {
+    fun create(id: UUID, endpointId: UUID, event: SerializedWebhookEvent, scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH,
+        executionTimeoutMs: Long? = null) {
         require(event.envelope.runId == id) { "Event must belong to this run" }
         jdbc.update(
-            "insert into webhook_test_runs (id, endpoint_id, event_id, event_body, scenario, planned_deliveries, max_attempts) values (?, ?, ?, ?, ?, ?, ?)",
-            id, endpointId, event.envelope.id, event.bodyBytes(), scenario.name, scenario.plannedDeliveries, scenario.maxAttempts,
+            "insert into webhook_test_runs (id, endpoint_id, event_id, event_body, scenario, planned_deliveries, max_attempts, execution_timeout_ms) values (?, ?, ?, ?, ?, ?, ?, ?)",
+            id, endpointId, event.envelope.id, event.bodyBytes(), scenario.name, scenario.plannedDeliveries, scenario.maxAttempts, executionTimeoutMs,
         )
     }
 
@@ -54,7 +56,7 @@ class WebhookTestRunRepository(private val jdbc: JdbcTemplate, mapper: ObjectMap
     fun findById(id: UUID): WebhookTestRunResponse? {
         val rows = jdbc.query(
             """
-            select r.id, r.endpoint_id, r.scenario, r.status, r.created_at, r.completed_at, r.event_id, r.event_body, r.planned_deliveries, r.max_attempts,
+            select r.id, r.endpoint_id, r.scenario, r.status, r.created_at, r.completed_at, r.event_id, r.event_body, r.planned_deliveries, r.max_attempts, r.execution_timeout_ms,
                    a.id as attempt_id, a.attempt_number, a.outcome, a.http_status, a.failure_reason, a.duration_ms,
                    a.started_at as attempt_started_at, a.completed_at as attempt_completed_at
             from webhook_test_runs r
@@ -72,7 +74,7 @@ class WebhookTestRunRepository(private val jdbc: JdbcTemplate, mapper: ObjectMap
 
     fun findPage(limit: Int, offset: Int): List<WebhookTestRunSummary> = jdbc.query(
         """
-        select id, endpoint_id, event_id, scenario, status, created_at, completed_at, planned_deliveries, max_attempts
+        select id, endpoint_id, event_id, scenario, status, created_at, completed_at, planned_deliveries, max_attempts, execution_timeout_ms
         from webhook_test_runs order by created_at desc, id desc limit ? offset ?
         """.trimIndent(),
         RowMapper { row, _ ->
@@ -83,6 +85,7 @@ class WebhookTestRunRepository(private val jdbc: JdbcTemplate, mapper: ObjectMap
                 row.getObject("created_at", OffsetDateTime::class.java).toInstant(),
                 row.getObject("completed_at", OffsetDateTime::class.java)?.toInstant(),
                 row.getInt("planned_deliveries"), row.getInt("max_attempts"),
+                row.getObject("execution_timeout_ms", Long::class.javaObjectType),
             )
         }, limit, offset,
     )

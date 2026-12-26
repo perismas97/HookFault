@@ -10,6 +10,7 @@ events, invalid signatures, and temporary delivery failures.
 The current version supports webhook endpoint registration, paginated endpoint
 inspection and run/attempt history, explicit live receiver-effect verification,
 stored evidence-based reliability reports,
+per-process execution admission and shared run deadlines,
 synchronous happy-path, duplicate-delivery, invalid-signature, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
@@ -283,6 +284,8 @@ number one. Reading it does not send another webhook. Responses use
 | `IN_PROGRESS` | Run/event committed, but no final run outcome recorded |
 | `HTTP_ACCEPTED` | Every planned delivery was accepted, or the retry-enabled delivery eventually returned a complete bounded `2xx` |
 | `FAILED` | A fixed-count scenario had a failed delivery, or the retry-enabled delivery stopped without acceptance |
+| `TIMED_OUT` | The shared execution budget expired; recorded attempts may be only part of the scenario |
+| `INTERRUPTED` | Cooperative cancellation stopped execution; recorded attempts are retained |
 
 With the SAFE demo receiver, the example should produce `HTTP_ACCEPTED`, an
 attempt HTTP status of `204`, and receiver counts of one processed event and
@@ -295,10 +298,63 @@ run with `FAILED`; it is not confused with an API validation error. Missing endp
 missing signing configuration returns `503` before a run is created.
 
 Run/event persistence and attempt writes use short transactions outside HTTP.
-A crash, interruption, or persistence failure can leave `IN_PROGRESS` records,
+A crash or persistence failure can leave `IN_PROGRESS` records,
 possibly alongside a terminal attempt. Inspection never resumes them or
 assumes a timeout means the receiver did nothing. Each new POST creates a
 different run and event; it is not an idempotent retry of the previous POST.
+
+## Execution Limits
+
+The backend admits at most four active test runs per process by default, with
+no application execution queue. When all slots are occupied, a new execute
+request returns `429 RUN_CAPACITY_EXCEEDED` and `Retry-After: 1`, without
+creating a run/event/attempt or sending a webhook. The client decides whether
+to try again. History and stored-report reads do not consume execution slots.
+Slots are released on completion, timeout, interruption, and storage errors.
+
+Every admitted execution has one monotonic time budget, defaulting to 20 seconds.
+It covers preparation, attempts, and retry backoff rather than restarting for
+each attempt. Each HTTP exchange is capped by the smaller of five seconds and
+the remaining budget, including the complete response body. Backoff is capped
+by the remaining budget too. No further attempt starts after expiry.
+
+Configure these bounded values in `backend/src/main/resources/application.yml`:
+
+```yaml
+hookfault:
+  execution:
+    max-concurrent-runs: 4
+    max-run-duration: 20s
+```
+
+Capacity must be 1-8 and duration 100 ms-60 s; invalid settings fail startup.
+The limit is local to one backend process, not a distributed quota. Each new
+run stores its configured `executionTimeoutMs`, exposed in run detail, history,
+and report delivery evidence. Legacy runs omit that field rather than receiving
+an invented historical limit.
+
+If the deadline expires after run creation, the API still returns a created
+run with terminal `TIMED_OUT` status and a completion timestamp. An in-flight
+attempt retains its observed response or transport failure; the sender cancels
+its HTTP exchange rather than discarding the attempt. Expiry before creation
+returns `408 RUN_DEADLINE_EXCEEDED`. A cooperative interrupt is recorded as
+`INTERRUPTED` when storage is available and the thread's interrupt flag is
+restored. Retry outcomes explicitly distinguish `TIMED_OUT`/`INTERRUPTED`, and
+an interrupted invalid-signature scenario has reaction `NOT_COMPLETED`.
+
+This is an execution budget, not a hard end-to-end HTTP response SLA: committing
+the final state and reading it back require bounded database cleanup outside
+that budget. The backend separately bounds pool acquisition to 2 s, PostgreSQL
+statement execution to 2 s and lock waits to 1.5 s, with connection/socket
+timeouts. An unavailable database can still prevent recording completion;
+storage errors propagate without resending or claiming success. A process
+crash can leave inspectable `IN_PROGRESS` evidence; there is no background replay.
+
+Stopping the sender cannot roll back an already committed receiver effect or
+prevent the receiver finishing work after HTTP cancellation. No automatic reset
+is performed. Version 2 reports mark stopped runs `UNVERIFIED` with
+`EXECUTION_NOT_COMPLETED` instead of judging a partial scenario against final
+effect targets. Use receiver inspection separately to investigate actual state.
 
 ## Duplicate Delivery
 
@@ -333,7 +389,8 @@ These are planned duplicates, not failure-triggered retries. A non-`2xx`
 response or recorded transport failure does not add requests or skip the
 remaining planned duplicates; it makes the final run `FAILED`, even if a later
 delivery succeeds. Persistence errors and unexpected execution interruptions
-stop the sequence and may leave the run `IN_PROGRESS`; GET never resumes it.
+stop the sequence; interruptions are recorded as `INTERRUPTED` when possible,
+while storage failures may leave `IN_PROGRESS`. GET never resumes it.
 
 Only the exact strings `HAPPY_PATH`, `DUPLICATE_DELIVERY`,
 `INVALID_SIGNATURE`, and `TRANSIENT_FAILURE` are accepted.
@@ -509,7 +566,7 @@ inspect receiver counts separately to verify its idempotent behavior.
 
 No database transaction is held during HTTP or backoff. Persistence errors and
 execution interruption stop work without another automatic send or false
-completion. A crash or interrupted wait can leave `IN_PROGRESS` evidence;
+completion. A crash or storage failure can leave `IN_PROGRESS` evidence;
 there is no background recovery or restart replay. Reposting the API request
 creates a different run, not a continuation of the old one.
 
@@ -547,7 +604,8 @@ overflowing parameters return `400` without echoing their rejected values.
 Use the next offset with the same limit to read another page.
 
 Run summaries contain only `id`, `endpointId`, `eventId`, `scenario`, `status`,
-`createdAt`, `completedAt`, `plannedDeliveries`, and `maxAttempts`. They do not
+`createdAt`, `completedAt`, `plannedDeliveries`, `maxAttempts`, and, for bounded
+runs, `executionTimeoutMs`. They do not
 load event bodies or return endpoint URLs, signing headers, or receiver bodies.
 Use the existing run detail route for the fictional event and final
 `retryOutcome`/`signatureReaction` observations. A partial attempt page is not
@@ -651,7 +709,8 @@ creates a new report ID; it does not send another webhook, resume retries, or
 reset the receiver. An unfinished run can be reported, but incomplete checks
 remain `UNVERIFIED`.
 
-Rule version 1 evaluates two checks:
+Rule version 2 evaluates two checks, preserving version 1's completed-scenario
+criteria and explicitly treating timed-out/interrupted execution as unverified:
 
 | Check | Evidence required for `PASS` |
 | --- | --- |
@@ -694,6 +753,12 @@ contains metadata only, ordered by `generatedAt DESC, id DESC`, with `limit`
 no reports has an empty history; unknown runs/reports return `404`. Responses
 use `Cache-Control: no-store`. Offset pages are not a frozen snapshot during
 concurrent report creation.
+
+Previously stored version 1 reports remain readable without re-evaluation or
+new fields being added to their delivery snapshots. New version 2 reports also
+capture the run's configured execution budget when available. Reset deletes
+receiver-side state for that run only; it does not delete backend run records,
+attempts, or stored report evidence.
 
 Verdicts apply to this local scenario's captured evidence. Receiver counters
 are self-reported at inspection time, not an independent audit or a guarantee
@@ -755,6 +820,8 @@ Application API errors use `application/problem+json` with a stable `code`:
 | `405` | `METHOD_NOT_ALLOWED` (includes the `Allow` header) |
 | `406` | `NOT_ACCEPTABLE` |
 | `413` | `REQUEST_TOO_LARGE` |
+| `408` | `RUN_DEADLINE_EXCEEDED` before run creation |
+| `429` | `RUN_CAPACITY_EXCEEDED`, with `Retry-After: 1` |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` |
 | `500` | `INTERNAL_ERROR` |
 | `503` | `SIGNING_NOT_CONFIGURED` |
@@ -1119,6 +1186,11 @@ a run foreign key, policy version, stored verdict, and a
 `(run_id, generated_at DESC, id DESC)` history index. Existing events, run
 states, attempts, and published migrations are unchanged.
 
+`V9__bound_run_execution.sql` adds nullable historical execution limits and
+terminal `TIMED_OUT`/`INTERRUPTED` run states. It permits report rule versions
+1 and 2, using version 2 for new reports without rewriting version 1 rows,
+their JSON snapshots, timestamps, or conclusions. Earlier migrations are unchanged.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -1183,6 +1255,13 @@ and read/write behavior. `ReliabilityReportHttpTest` requires Docker and verifie
 real PostgreSQL snapshots, unchanged delivery records, reset-sensitive new
 reports versus immutable old reports, pagination and timestamp ties, safe API
 errors, OpenAPI schemas, and V7 upgrades with storage constraints.
+
+Execution-limit tests cover monotonic deadlines, admission without queues,
+permit release, interruption preservation, clamped retry waits, and bounded
+HTTP exchanges. `BoundedTestRunHttpTest` requires Docker and verifies real
+`429` responses without writes/sends, persisted deadline outcomes, database
+timeouts, V8 upgrades, and unchanged version 1 reports after receiver-state reset
+and version 2 report generation.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

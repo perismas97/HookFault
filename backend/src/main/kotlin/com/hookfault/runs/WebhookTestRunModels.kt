@@ -2,6 +2,7 @@ package com.hookfault.runs
 
 import com.fasterxml.jackson.annotation.JsonAnySetter
 import com.fasterxml.jackson.annotation.JsonCreator
+import com.fasterxml.jackson.annotation.JsonInclude
 import com.hookfault.delivery.WebhookAttemptFailure
 import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.events.WebhookEventEnvelope
@@ -50,6 +51,8 @@ enum class WebhookTestRunStatus {
     IN_PROGRESS,
     HTTP_ACCEPTED,
     FAILED,
+    TIMED_OUT,
+    INTERRUPTED,
 }
 
 enum class InvalidSignatureReaction {
@@ -58,6 +61,7 @@ enum class InvalidSignatureReaction {
     ACCEPTED_WITH_2XX,
     OTHER_HTTP_RESPONSE,
     DELIVERY_FAILURE,
+    NOT_COMPLETED,
 }
 
 enum class TransientRetryOutcome {
@@ -65,6 +69,8 @@ enum class TransientRetryOutcome {
     DELIVERED,
     EXHAUSTED,
     NON_RETRYABLE,
+    TIMED_OUT,
+    INTERRUPTED,
 }
 
 data class TestRunAttemptResponse(
@@ -93,12 +99,17 @@ data class WebhookTestRunResponse(
     val attempts: List<TestRunAttemptResponse> = listOfNotNull(attempt),
     @field:Schema(description = "Maximum total attempts, including the first send. Retries may stop before this limit.")
     val maxAttempts: Int = plannedDeliveries,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @field:Schema(description = "Configured execution budget in milliseconds; absent for legacy runs.")
+    val executionTimeoutMs: Long? = null,
 ) {
     @get:Schema(description = "Retry outcome for TRANSIENT_FAILURE only; null for other scenarios. Delivery is not proof of consumer effects.")
     val retryOutcome: TransientRetryOutcome?
         get() {
             if (scenario != WebhookTestScenario.TRANSIENT_FAILURE.name) return null
             if (status == WebhookTestRunStatus.IN_PROGRESS) return TransientRetryOutcome.PENDING
+            if (status == WebhookTestRunStatus.TIMED_OUT) return TransientRetryOutcome.TIMED_OUT
+            if (status == WebhookTestRunStatus.INTERRUPTED) return TransientRetryOutcome.INTERRUPTED
             if (status == WebhookTestRunStatus.HTTP_ACCEPTED) return TransientRetryOutcome.DELIVERED
             val last = attempts.maxByOrNull { it.attemptNumber }
             return if (last != null && last.attemptNumber == maxAttempts &&
@@ -111,6 +122,7 @@ data class WebhookTestRunResponse(
     val signatureReaction: InvalidSignatureReaction?
         get() {
             if (scenario != WebhookTestScenario.INVALID_SIGNATURE.name) return null
+            if (status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) return InvalidSignatureReaction.NOT_COMPLETED
             val first = attempt ?: return InvalidSignatureReaction.PENDING
             return when {
                 first.outcome == WebhookAttemptOutcome.IN_PROGRESS -> InvalidSignatureReaction.PENDING
