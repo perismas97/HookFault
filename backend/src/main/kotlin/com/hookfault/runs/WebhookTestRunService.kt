@@ -39,15 +39,21 @@ class WebhookTestRunService(
         budget.check()
         destinations.requireAllowed(endpoint.url)
         val id = UUID.randomUUID()
-        val event = serializer.serialize(events.userCreated(id, UUID.randomUUID()))
+        val userId = UUID.randomUUID()
+        val planned = if (scenario == WebhookTestScenario.OUT_OF_ORDER) {
+            val older = serializer.serialize(events.profileUpdated(id, userId, 1, "Previous demo profile"))
+            val newer = serializer.serialize(events.profileUpdated(id, userId, 2, "Current demo profile"))
+            listOf(newer, older)
+        } else listOf(serializer.serialize(events.userCreated(id, userId)))
+        val event = planned.first()
         val firstSigned = signer.sign(event, Instant.now())
         budget.check()
-        runs.create(id, endpoint.id, event, scenario, budget.timeoutMs)
+        runs.create(id, endpoint.id, event, scenario, budget.timeoutMs, planned.drop(1))
         try {
             val accepted = if (scenario == WebhookTestScenario.TRANSIENT_FAILURE) {
                 deliverWithRetries(endpoint.id, event, firstSigned, budget)
             } else {
-                deliverPlanned(endpoint.id, event, firstSigned, scenario, budget)
+                deliverPlanned(endpoint.id, planned, firstSigned, scenario, budget)
             }
             budget.check()
             runs.finish(id, if (accepted) WebhookTestRunStatus.HTTP_ACCEPTED else WebhookTestRunStatus.FAILED)
@@ -66,12 +72,13 @@ class WebhookTestRunService(
     }
 
     private fun deliverPlanned(
-        endpointId: UUID, event: SerializedWebhookEvent, firstSigned: SignedWebhookEvent, scenario: WebhookTestScenario,
+        endpointId: UUID, planned: List<SerializedWebhookEvent>, firstSigned: SignedWebhookEvent, scenario: WebhookTestScenario,
         budget: RunExecutionBudget,
     ): Boolean {
         var accepted = true
         for (number in 1..scenario.plannedDeliveries) {
             budget.check()
+            val event = if (scenario == WebhookTestScenario.OUT_OF_ORDER) planned[number - 1] else planned.first()
             val signed = if (number == 1) firstSigned else signer.sign(event, Instant.now())
             val outbound = if (scenario == WebhookTestScenario.INVALID_SIGNATURE) corruptSignature(signed) else signed
             val attempt = delivery.deliverWithinBudget(endpointId, outbound, number, budget)

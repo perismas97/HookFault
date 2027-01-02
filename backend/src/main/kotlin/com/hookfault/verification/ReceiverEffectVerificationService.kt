@@ -28,19 +28,15 @@ class ReceiverEffectVerificationService(
     @Transactional(propagation = Propagation.NEVER)
     @Throws(InterruptedException::class)
     fun verify(run: WebhookTestRunResponse): ReceiverEffectVerification {
-        val expected = when (run.scenario) {
-            "INVALID_SIGNATURE" -> ExpectedReceiverEffects(0, 0)
-            "HAPPY_PATH", "DUPLICATE_DELIVERY", "TRANSIENT_FAILURE" -> ExpectedReceiverEffects(1, 1)
-            else -> null
-        }
+        val expected = expectedReceiverEffects(run)
         fun result(reason: EffectVerificationReason, observed: ObservedReceiverEffects? = null, httpStatus: Int? = null) =
             ReceiverEffectVerification(run.id, run.endpointId, run.event.id, run.scenario, run.status, Instant.now(),
                 when (reason) {
-                    EffectVerificationReason.COUNTS_MATCH -> EffectVerificationStatus.MATCH
-                    EffectVerificationReason.UNEXPECTED_COUNTS -> EffectVerificationStatus.MISMATCH
+                    EffectVerificationReason.COUNTS_MATCH, EffectVerificationReason.PROFILE_STATE_MATCH -> EffectVerificationStatus.MATCH
+                    EffectVerificationReason.UNEXPECTED_COUNTS, EffectVerificationReason.UNEXPECTED_PROFILE_STATE -> EffectVerificationStatus.MISMATCH
                     else -> EffectVerificationStatus.UNVERIFIED
                 }, reason, expected, observed, httpStatus)
-        if (expected == null) return result(EffectVerificationReason.UNSUPPORTED_SCENARIO)
+        if (expected == null) return result(if (run.scenario == "OUT_OF_ORDER") EffectVerificationReason.INCONSISTENT_RUN_EVIDENCE else EffectVerificationReason.UNSUPPORTED_SCENARIO)
         if (run.status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) {
             return result(EffectVerificationReason.EXECUTION_NOT_COMPLETED)
         }
@@ -52,9 +48,14 @@ class ReceiverEffectVerificationService(
             is ReceiverInspectionResult.Unavailable -> result(inspection.reason, httpStatus = inspection.httpStatus)
             is ReceiverInspectionResult.Observed -> {
                 val actual = inspection.effects
-                val matches = actual.processedEventCount == expected.processedEventCount &&
-                    actual.welcomeNotificationCount == expected.welcomeNotificationCount
-                result(if (matches) EffectVerificationReason.COUNTS_MATCH else EffectVerificationReason.UNEXPECTED_COUNTS,
+                if (expected.profiles != null && actual.profiles == null) return result(EffectVerificationReason.UNSUPPORTED_RECEIVER, httpStatus = inspection.httpStatus)
+                val reason = when {
+                    actual.processedEventCount != expected.processedEventCount || actual.welcomeNotificationCount != expected.welcomeNotificationCount -> EffectVerificationReason.UNEXPECTED_COUNTS
+                    !receiverEffectsMatch(expected, actual) -> EffectVerificationReason.UNEXPECTED_PROFILE_STATE
+                    expected.profiles != null -> EffectVerificationReason.PROFILE_STATE_MATCH
+                    else -> EffectVerificationReason.COUNTS_MATCH
+                }
+                result(reason,
                     actual, inspection.httpStatus)
             }
         }

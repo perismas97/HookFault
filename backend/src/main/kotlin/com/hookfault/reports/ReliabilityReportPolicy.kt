@@ -5,8 +5,11 @@ import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.runs.TestRunAttemptResponse
 import com.hookfault.runs.WebhookTestRunResponse
 import com.hookfault.runs.WebhookTestRunStatus
+import com.hookfault.runs.outOfOrderTarget
 import com.hookfault.verification.EffectVerificationStatus
 import com.hookfault.verification.ReceiverEffectVerification
+import com.hookfault.verification.expectedReceiverEffects
+import com.hookfault.verification.receiverEffectsMatch
 import org.springframework.stereotype.Component
 
 @Component
@@ -25,9 +28,15 @@ class ReliabilityReportPolicy {
         val count = when (run.scenario) {
             "HAPPY_PATH", "INVALID_SIGNATURE", "TRANSIENT_FAILURE" -> 1
             "DUPLICATE_DELIVERY" -> 3
+            "OUT_OF_ORDER" -> 2
             else -> return unknown(ReportReason.UNSUPPORTED_SCENARIO, "This rule version does not define the scenario.")
         }
         val maximum = if (run.scenario == "TRANSIENT_FAILURE") 3 else count
+        if (run.scenario == "OUT_OF_ORDER" && (outOfOrderTarget(run) == null || attempts.any {
+                it.attemptNumber !in 1..2 || it.eventId != run.events?.getOrNull(it.attemptNumber - 1)?.id
+            })) {
+            return unknown(ReportReason.INCONSISTENT_RUN_EVIDENCE, "The captured versioned event sequence or attempt-to-event identities do not match the scenario.")
+        }
         if (run.plannedDeliveries != count || run.maxAttempts != maximum || attempts.size > maximum ||
             attempts.map { it.id }.toSet().size != attempts.size || attempts.map { it.attemptNumber } != (1..attempts.size).toList()) {
             return unknown(ReportReason.INCONSISTENT_RUN_EVIDENCE, "Stored delivery identity, numbering, or limits are inconsistent.")
@@ -81,11 +90,7 @@ class ReliabilityReportPolicy {
     }
 
     private fun effects(run: WebhookTestRunResponse, effects: ReceiverEffectVerification): ReliabilityCheck {
-        val target = when (run.scenario) {
-            "INVALID_SIGNATURE" -> 0L
-            "HAPPY_PATH", "DUPLICATE_DELIVERY", "TRANSIENT_FAILURE" -> 1L
-            else -> null
-        }
+        val target = expectedReceiverEffects(run)
         val actual = effects.observed
         if (run.status in setOf(WebhookTestRunStatus.TIMED_OUT, WebhookTestRunStatus.INTERRUPTED)) {
             return ReliabilityCheck(ReportCheckCode.RECEIVER_EFFECTS, ReportVerdict.UNVERIFIED, ReportReason.EXECUTION_NOT_COMPLETED,
@@ -93,8 +98,8 @@ class ReliabilityReportPolicy {
         }
         val measured = actual != null && target != null && effects.inspectionHttpStatus == 200 && actual.runId == run.id &&
             actual.processedEventCount >= 0 && actual.welcomeNotificationCount >= 0 &&
-            effects.expected?.processedEventCount == target && effects.expected.welcomeNotificationCount == target
-        val matches = actual?.processedEventCount == target && actual?.welcomeNotificationCount == target
+            effects.expected == target && (target.profiles == null || actual.profiles != null)
+        val matches = actual != null && target != null && receiverEffectsMatch(target, actual)
         val conclusionConsistent = when (effects.status) {
             EffectVerificationStatus.MATCH -> measured && matches
             EffectVerificationStatus.MISMATCH -> measured && !matches
@@ -113,8 +118,8 @@ class ReliabilityReportPolicy {
             ReportVerdict.UNVERIFIED -> ReportReason.RECEIVER_OBSERVATION_UNAVAILABLE
         }
         val detail = when (verdict) {
-            ReportVerdict.PASS -> "Both receiver-reported counters matched their scenario targets at the observation time."
-            ReportVerdict.FAIL -> "At least one receiver-reported counter differed from its scenario target at the observation time."
+            ReportVerdict.PASS -> "Receiver-reported counters and any versioned profile state matched the scenario targets at the observation time."
+            ReportVerdict.FAIL -> "Receiver-reported counters or versioned profile state differed from the scenario targets at the observation time."
             ReportVerdict.UNVERIFIED -> "The captured observation does not establish this run's receiver effects."
         }
         return ReliabilityCheck(ReportCheckCode.RECEIVER_EFFECTS, verdict, reason, detail, emptyList(), effects.checkedAt)

@@ -234,14 +234,33 @@ class BrokenReceiverHttpTest @Autowired internal constructor(
     private fun assertState(id: UUID, effects: Long) {
         val response = send(management(id).GET().build())
         assertThat(response.statusCode()).isEqualTo(200)
-        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v1")
+        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v2")
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = mapper.readTree(response.body())
-        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "mode", "processedEventCount", "welcomeNotificationCount")
+        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "mode", "processedEventCount", "welcomeNotificationCount", "profiles")
         assertThat(snapshot.path("runId").asString()).isEqualTo(id.toString())
         assertThat(snapshot.path("mode").asString()).isEqualTo("BROKEN")
         assertThat(snapshot.path("processedEventCount").asLong()).isEqualTo(effects)
         assertThat(snapshot.path("welcomeNotificationCount").asLong()).isEqualTo(effects)
+    }
+
+    @Test
+    fun authenticatedOutOfOrderProfilesDeliberatelyRegressToTheLastArrival() {
+        val first = UUID.randomUUID()
+        val second = UUID.randomUUID()
+        fun profile(id: UUID, version: Int, name: String) =
+            """{"schemaVersion":1,"id":"$id","type":"demo.user.profile.updated","occurredAt":"2026-11-06T10:00:00Z","runId":"$run","payload":{"userId":"$user","displayName":"$name","version":$version}}""".toByteArray()
+        val newest = profile(first, 2, "Current demo profile")
+        val older = profile(second, 1, "Previous demo profile")
+        assertThat(send(request("/webhooks").POST(HttpRequest.BodyPublishers.ofByteArray(newest)).build()).statusCode()).isEqualTo(401)
+        listOf(newest, older).forEach { assertThat(send(signed(bytes = it).build()).statusCode()).isEqualTo(204) }
+        val snapshot = mapper.readTree(send(management(run).GET().build()).body())
+        assertThat(snapshot.path("processedEventCount").asLong()).isEqualTo(2)
+        assertThat(snapshot.path("welcomeNotificationCount").asLong()).isZero()
+        assertThat(snapshot.path("profiles").path(0).path("version").asInt()).isEqualTo(1)
+        assertThat(snapshot.path("profiles").path(0).path("eventId").asString()).isEqualTo(second.toString())
+        assertThat(send(management(run).DELETE().build()).statusCode()).isEqualTo(204)
+        assertThat(mapper.readTree(send(management(run).GET().build()).body()).path("profiles").size()).isZero()
     }
 
     private fun assertFaults(failures: Int, delays: Int) {

@@ -26,7 +26,7 @@ class WebhookEventSerializerTest {
         type = WebhookEventType.DEMO_USER_CREATED,
         occurredAt = Instant.parse("2026-11-06T10:00:00.123456789Z"),
         runId = UUID.fromString("00000000-0000-4000-8000-000000000002"),
-        payload = DemoUserCreatedPayload(UUID.fromString("00000000-0000-4000-8000-000000000003"), "Demo user"),
+        payload = DemoUserPayload(UUID.fromString("00000000-0000-4000-8000-000000000003"), "Demo user"),
     )
 
     @Test

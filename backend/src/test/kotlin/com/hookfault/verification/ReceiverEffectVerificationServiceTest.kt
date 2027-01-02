@@ -4,7 +4,7 @@ import com.hookfault.delivery.WebhookAttemptFailure
 import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.endpoints.WebhookEndpoint
 import com.hookfault.endpoints.WebhookEndpointService
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventType
 import com.hookfault.runs.TestRunAttemptResponse
@@ -28,7 +28,7 @@ class ReceiverEffectVerificationServiceTest {
     private val attempt = TestRunAttemptResponse(UUID.randomUUID(), 1, WebhookAttemptOutcome.HTTP_RESPONSE, 204, null, 10, Instant.now(), Instant.now())
     private var run = WebhookTestRunResponse(id, endpoint.id, "HAPPY_PATH", WebhookTestRunStatus.HTTP_ACCEPTED,
         Instant.now(), Instant.now(), WebhookEventEnvelope(1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, Instant.now(), id,
-            DemoUserCreatedPayload(UUID.randomUUID(), "Demo user")), attempt)
+            DemoUserPayload(UUID.randomUUID(), "Demo user")), attempt)
     private val runs = Mockito.mock(WebhookTestRunRepository::class.java) { run }
     private val endpoints = Mockito.mock(WebhookEndpointService::class.java) { endpoint }
     private val receiver = Mockito.mock(ReceiverInspectionClient::class.java)

@@ -5,7 +5,7 @@ import com.hookfault.endpoints.WebhookEndpoint
 import com.hookfault.endpoints.WebhookEndpointNotFoundException
 import com.hookfault.endpoints.WebhookEndpointRepository
 import com.hookfault.endpoints.WebhookEndpointService
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.SerializedWebhookEvent
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventSerializer
@@ -109,7 +109,7 @@ class WebhookDeliveryPersistenceTest @Autowired constructor(
     private val paths = mutableListOf<String>()
     private val envelope = WebhookEventEnvelope(
         1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, Instant.now(), UUID.randomUUID(),
-        DemoUserCreatedPayload(UUID.randomUUID(), "Demo payload privacy marker"),
+        DemoUserPayload(UUID.randomUUID(), "Demo payload privacy marker"),
     )
 
     @AfterEach

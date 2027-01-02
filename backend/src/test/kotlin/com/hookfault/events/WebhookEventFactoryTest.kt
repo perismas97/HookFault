@@ -16,6 +16,25 @@ class WebhookEventFactoryTest {
     private val factory = WebhookEventFactory(Clock.fixed(instant, ZoneOffset.UTC))
 
     @Test
+    fun profileUpdatesHaveDistinctIdentitiesAndExplicitVersionsWithTheSameSubject() {
+        val run = UUID.randomUUID()
+        val user = UUID.randomUUID()
+        val latest = factory.profileUpdated(run, user, 2, "Current demo profile")
+        val older = factory.profileUpdated(run, user, 1, "Previous demo profile")
+        assertThat(latest.id).isNotEqualTo(older.id)
+        assertThat(latest.type).isEqualTo(WebhookEventType.DEMO_USER_PROFILE_UPDATED)
+        assertThat(latest.payload.userId).isEqualTo(older.payload.userId)
+        assertThat(latest.payload.version).isEqualTo(2)
+        assertThat(older.payload.version).isEqualTo(1)
+        val mapper = JsonMapper.builder().addModule(KotlinModule.Builder().build()).build()
+        val serialized = WebhookEventSerializer(mapper).serialize(latest)
+        assertThat(mapper.readValue(serialized.bodyBytes(), WebhookEventEnvelope::class.java)).isEqualTo(latest)
+        assertThat(mapper.readTree(serialized.bodyBytes()).path("payload").path("version").asInt()).isEqualTo(2)
+        org.assertj.core.api.Assertions.assertThatThrownBy { factory.profileUpdated(run, user, 0, "Invalid demo profile") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
     fun createsFictionalEventsWithExplicitRunAndSubjectIdentity() {
         val runId = UUID.randomUUID()
         val userId = UUID.randomUUID()
@@ -25,7 +44,7 @@ class WebhookEventFactoryTest {
         assertThat(event.runId).isEqualTo(runId)
         assertThat(event.occurredAt).isEqualTo(instant)
         assertThat(event.type).isEqualTo(WebhookEventType.DEMO_USER_CREATED)
-        assertThat(event.payload).isEqualTo(DemoUserCreatedPayload(userId, "Demo user"))
+        assertThat(event.payload).isEqualTo(DemoUserPayload(userId, "Demo user"))
     }
 
     @Test

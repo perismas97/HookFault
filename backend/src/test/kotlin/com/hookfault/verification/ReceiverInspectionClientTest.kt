@@ -65,6 +65,15 @@ class ReceiverInspectionClientTest {
     private fun json() = """{"runId":"$id","mode":"SAFE","processedEventCount":1,"welcomeNotificationCount":1}""".toByteArray()
 
     @Test
+    fun supportsProtocolTwoWhileKeepingStrictLegacyProtocolValidation() {
+        handler = { reply(it, (json().toString(Charsets.UTF_8).dropLast(1) + ",\"profiles\":[]}").toByteArray(), marker = "demo-v2") }
+        val result = subject().inspect("$base/webhooks", id) as ReceiverInspectionResult.Observed
+        assertThat(result.effects.profiles).isEmpty()
+        handler = { reply(it, marker = "demo-v2") }
+        assertThat(subject().inspect("$base/webhooks", id)).isEqualTo(ReceiverInspectionResult.Unavailable(EffectVerificationReason.INVALID_RESPONSE, 200))
+    }
+
+    @Test
     fun requestsOnlyTheFixedInspectionPathWithoutWebhookQueriesOrSigningHeaders() {
         handler = {
             assertThat(it.requestMethod).isEqualTo("GET")
@@ -91,7 +100,7 @@ class ReceiverInspectionClientTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["", "demo-v2", "demo-v1,demo-v1"])
+    @ValueSource(strings = ["", "demo-v3", "demo-v1,demo-v1"])
     fun requiresAnUnambiguousSupportedProtocolMarker(marker: String) {
         handler = { reply(it, marker = marker.takeIf { value -> value.isNotEmpty() }) }
         assertThat(subject().inspect("$base/webhooks", id))

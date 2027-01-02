@@ -16,6 +16,7 @@ import java.util.UUID
 
 internal const val RECEIVER_PROTOCOL_HEADER = "X-HookFault-Receiver"
 internal const val RECEIVER_PROTOCOL_VERSION = "demo-v1"
+internal const val RECEIVER_PROFILE_PROTOCOL_VERSION = "demo-v2"
 
 @Component
 class ReceiverInspectionClient internal constructor(
@@ -47,11 +48,12 @@ class ReceiverInspectionClient internal constructor(
                 when {
                     result.status in setOf(404, 405, 501) -> ReceiverInspectionResult.Unavailable(EffectVerificationReason.UNSUPPORTED_RECEIVER, result.status)
                     result.status != 200 -> ReceiverInspectionResult.Unavailable(EffectVerificationReason.HTTP_ERROR, result.status)
-                    result.headers.allValues(RECEIVER_PROTOCOL_HEADER).singleOrNull() != RECEIVER_PROTOCOL_VERSION ->
+                    result.headers.allValues(RECEIVER_PROTOCOL_HEADER).singleOrNull() !in setOf(RECEIVER_PROTOCOL_VERSION, RECEIVER_PROFILE_PROTOCOL_VERSION) ->
                         ReceiverInspectionResult.Unavailable(EffectVerificationReason.UNSUPPORTED_RECEIVER, result.status)
                     !isJson(result.headers.firstValue("Content-Type").orElse("")) ->
                         ReceiverInspectionResult.Unavailable(EffectVerificationReason.INVALID_RESPONSE, result.status)
-                    else -> decoder.decode(result.bodyBytes(), runId)?.let { ReceiverInspectionResult.Observed(it, result.status) }
+                    else -> decoder.decode(result.bodyBytes(), runId,
+                        result.headers.allValues(RECEIVER_PROTOCOL_HEADER).single() == RECEIVER_PROFILE_PROTOCOL_VERSION)?.let { ReceiverInspectionResult.Observed(it, result.status) }
                         ?: ReceiverInspectionResult.Unavailable(EffectVerificationReason.INVALID_RESPONSE, result.status)
                 }
             }

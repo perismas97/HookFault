@@ -20,7 +20,7 @@ data class ExecuteWebhookTestRunRequest(
     @field:Pattern(regexp = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     @field:Schema(description = "Registered local endpoint UUID.", format = "uuid")
     val endpointId: String,
-    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends three times; INVALID_SIGNATURE corrupts the HMAC; TRANSIENT_FAILURE retries eligible failures up to three total attempts.", defaultValue = "HAPPY_PATH")
+    @field:Schema(description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY repeats one event three times; INVALID_SIGNATURE corrupts the HMAC; TRANSIENT_FAILURE retries eligible failures up to three total attempts; OUT_OF_ORDER sends two profile updates in version order 2 then 1.", defaultValue = "HAPPY_PATH")
     val scenario: WebhookTestScenario = WebhookTestScenario.HAPPY_PATH,
 ) {
     @JsonAnySetter
@@ -34,6 +34,7 @@ enum class WebhookTestScenario(val plannedDeliveries: Int, val maxAttempts: Int 
     HAPPY_PATH(1),
     DUPLICATE_DELIVERY(3),
     INVALID_SIGNATURE(1),
+    OUT_OF_ORDER(2),
     TRANSIENT_FAILURE(1, WebhookRetryPolicy.MAX_ATTEMPTS);
 
     companion object {
@@ -82,9 +83,12 @@ data class TestRunAttemptResponse(
     val durationMs: Long?,
     val startedAt: Instant,
     val completedAt: Instant?,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @field:Schema(description = "Event identity for the multi-event OUT_OF_ORDER scenario.")
+    val eventId: UUID? = null,
 )
 
-@Schema(description = "One fictional event and its delivery evidence. HTTP_ACCEPTED is not proof of consumer side effects.")
+@Schema(description = "A bounded fictional webhook scenario. event is the first-event alias; OUT_OF_ORDER also exposes both immutable events in delivery order. HTTP_ACCEPTED is not proof of consumer side effects.")
 data class WebhookTestRunResponse(
     val id: UUID,
     val endpointId: UUID,
@@ -102,6 +106,9 @@ data class WebhookTestRunResponse(
     @get:JsonInclude(JsonInclude.Include.NON_NULL)
     @field:Schema(description = "Configured execution budget in milliseconds; absent for legacy runs.")
     val executionTimeoutMs: Long? = null,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @field:Schema(description = "Immutable events in delivery order for OUT_OF_ORDER. event remains the first-event alias.")
+    val events: List<WebhookEventEnvelope>? = null,
 ) {
     @get:Schema(description = "Retry outcome for TRANSIENT_FAILURE only; null for other scenarios. Delivery is not proof of consumer effects.")
     val retryOutcome: TransientRetryOutcome?

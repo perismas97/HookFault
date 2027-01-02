@@ -1,6 +1,6 @@
 package com.hookfault.delivery
 
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.SerializedWebhookEvent
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventSerializer
@@ -59,7 +59,7 @@ class WebhookDeliveryClientTest {
     private val serializer = WebhookEventSerializer(JsonMapper.builder().addModule(KotlinModule.Builder().build()).build())
     private val envelope = WebhookEventEnvelope(
         1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, Instant.parse("2026-11-20T10:00:00Z"),
-        UUID.randomUUID(), DemoUserCreatedPayload(UUID.randomUUID(), "Demo \u03b1 \"quoted\""),
+        UUID.randomUUID(), DemoUserPayload(UUID.randomUUID(), "Demo \u03b1 \"quoted\""),
     )
     private val event = serializer.serialize(envelope)
     private val sentAt = Instant.parse("2026-11-20T10:00:05Z")

@@ -9,7 +9,7 @@ import io.swagger.v3.oas.annotations.media.Schema
 import java.time.Instant
 import java.util.UUID
 
-internal const val REPORT_RULE_VERSION = 2
+internal const val REPORT_RULE_VERSION = 3
 internal const val MAX_REPORT_BYTES = 64 * 1024
 enum class ReportVerdict { PASS, FAIL, UNVERIFIED }
 enum class ReportCheckCode { DELIVERY_EXPECTATION, RECEIVER_EFFECTS }
@@ -46,12 +46,17 @@ data class ReportDeliveryEvidence(
     val attempts: List<TestRunAttemptResponse>,
     @get:JsonInclude(JsonInclude.Include.NON_NULL)
     val executionTimeoutMs: Long? = null,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val events: List<ReportEventEvidence>? = null,
 ) {
     companion object {
         fun from(run: WebhookTestRunResponse) = ReportDeliveryEvidence(run.id, run.endpointId, run.event.id,
-            run.scenario, run.status, run.createdAt, run.completedAt, run.plannedDeliveries, run.maxAttempts, run.attempts.toList(), run.executionTimeoutMs)
+            run.scenario, run.status, run.createdAt, run.completedAt, run.plannedDeliveries, run.maxAttempts, run.attempts.toList(), run.executionTimeoutMs,
+            run.events?.mapIndexed { index, event -> ReportEventEvidence(event.id, event.payload.userId, event.payload.version, index + 1) })
     }
 }
+
+data class ReportEventEvidence(val eventId: UUID, val userId: UUID, val version: Int?, val deliveryPosition: Int)
 
 data class ReliabilityReportContent(
     val checks: List<ReliabilityCheck>,

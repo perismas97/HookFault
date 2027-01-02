@@ -2,7 +2,7 @@ package com.hookfault.delivery
 
 import com.hookfault.endpoints.WebhookEndpoint
 import com.hookfault.endpoints.WebhookEndpointService
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.SerializedWebhookEvent
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventType
@@ -25,7 +25,7 @@ class WebhookDeliveryServiceTest {
     private val endpoint = WebhookEndpoint(UUID.randomUUID(), "Demo", "http://localhost:8090/webhooks", now)
     private val envelope = WebhookEventEnvelope(
         1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, now, UUID.randomUUID(),
-        DemoUserCreatedPayload(UUID.randomUUID(), "Demo user"),
+        DemoUserPayload(UUID.randomUUID(), "Demo user"),
     )
     private val event = SignedWebhookEvent(SerializedWebhookEvent(envelope, "{}".toByteArray()), now.epochSecond, "v1=test")
     private var pending: WebhookDeliveryAttempt? = null

@@ -11,6 +11,7 @@ internal enum class ReceiverMode(prefix: String, val lockNamespace: String) {
     val processedEventsTable = "hookfault_receiver.${prefix}processed_events"
     val notificationsTable = "hookfault_receiver.${prefix}welcome_notifications"
     val faultsTable = "hookfault_receiver.${prefix}receiver_faults"
+    val profilesTable = "hookfault_receiver.${prefix}user_profiles"
 }
 
 @Component

@@ -11,7 +11,7 @@ The current version supports webhook endpoint registration, paginated endpoint
 inspection and run/attempt history, explicit live receiver-effect verification,
 stored evidence-based reliability reports,
 per-process execution admission and shared run deadlines,
-synchronous happy-path, duplicate-delivery, invalid-signature, and
+synchronous happy-path, duplicate-delivery, invalid-signature, out-of-order, and
 bounded transient-failure retry runs, a local destination allowlist, consistent
 API errors, Swagger UI, bounded
 signed HTTP delivery with persisted attempts, a versioned event model, and a
@@ -261,8 +261,8 @@ container. If both applications run directly on the host, use
 `http://127.0.0.1:8090/webhooks` instead and configure their shared key file.
 
 `POST /api/v1/test-runs` accepts a registered `endpointId` and an optional
-`scenario`, defaulting to `HAPPY_PATH`. It generates one fictional
-`demo.user.created` event, persists its exact UTF-8 bytes, signs them with the
+`scenario`, defaulting to `HAPPY_PATH`. It generates the scenario's fictional
+events, persists their exact UTF-8 bytes, signs them with the
 configured key, sends the scenario's bounded requests, and records each
 attempt and the run result. No arbitrary payload, URL, or repetition count is
 accepted. The call is synchronous. Only the opt-in `TRANSIENT_FAILURE` scenario
@@ -396,6 +396,59 @@ Only the exact strings `HAPPY_PATH`, `DUPLICATE_DELIVERY`,
 `INVALID_SIGNATURE`, and `TRANSIENT_FAILURE` are accepted.
 Unknown names, numbers, objects, arrays, and explicit `null` return `400` before
 execution. There is no request field for increasing the fixed delivery counts.
+
+## Out-Of-Order Profile Updates
+
+`OUT_OF_ORDER` generates two distinct `demo.user.profile.updated` events for
+the same fictional user and run. It commits both immutable event bodies before
+sending version **2**, then version **1**, once each. No retries are added.
+Ordering is based on the explicit aggregate version, not arrival time or the
+wall-clock timestamp.
+
+The SAFE receiver records both event identities but updates profile state only
+if the incoming version is greater than the stored version. Duplicate event
+IDs and older/equal versions cannot replace an already applied profile.
+BROKEN deliberately applies the last arrival without a version guard. Both
+still enforce HMAC and timestamp verification. Profile updates do not create
+welcome notifications.
+
+With all Compose services rebuilt and running, compare the two modes:
+
+```powershell
+foreach ($target in @(
+    @{ name = 'SAFE ordering'; url = 'http://demo-receiver:8090/webhooks' },
+    @{ name = 'BROKEN ordering'; url = 'http://demo-receiver-broken:8090/webhooks' }
+)) {
+    $endpoint = Invoke-RestMethod -Method Post 'http://127.0.0.1:8080/api/v1/webhook-endpoints' `
+        -ContentType application/json -Body ($target | ConvertTo-Json)
+    $run = Invoke-RestMethod -Method Post 'http://127.0.0.1:8080/api/v1/test-runs' `
+        -ContentType application/json -Body (@{ endpointId = $endpoint.id; scenario = 'OUT_OF_ORDER' } | ConvertTo-Json)
+    $report = Invoke-RestMethod -Method Post "http://127.0.0.1:8080/api/v1/test-runs/$($run.id)/reports"
+    [pscustomobject]@{
+        Receiver = $target.name
+        RunId = $run.id
+        Verdict = $report.verdict
+        ExpectedVersion = $report.effects.expected.profiles[0].version
+        ObservedVersion = $report.effects.observed.profiles[0].version
+    } | Format-Table
+}
+```
+
+| Receiver | HTTP evidence | Processed events / notifications | Final profile | Report |
+| --- | --- | --- | --- | --- |
+| SAFE | Two complete `204` responses | 2 / 0 | Version 2, `Current demo profile` | `PASS` |
+| BROKEN | Two complete `204` responses | 2 / 0 | Version 1, `Previous demo profile` | `FAIL` |
+
+Run detail exposes `events` in delivery order; `event` remains the first-event
+alias. Each out-of-order attempt includes its `eventId`, including in paginated
+attempt history. Reports preserve the event IDs, user IDs, versions, delivery
+positions, and expected/observed profile state (user, version, name, and event
+identity). Thus identical counters and successful HTTP responses do not hide
+an incorrect final state. A legacy receiver without profile inspection leaves
+the effects check `UNVERIFIED`, not an invented missing profile. A confirmed
+unexpected HTTP response can still make the overall report `FAIL`.
+Stopped runs retain the existing
+deadline/interruption behavior and are not judged as completed scenarios.
 
 ## Invalid Signature
 
@@ -631,7 +684,7 @@ across separate HTTP requests. No signing key is needed to read stored history.
 ## Verify Receiver Effects
 
 Explicitly compare a completed run's expected effects with the demo receiver's
-current counters. This is separate from the delivery status and sends no new
+current counters and any scenario-specific profile state. This is separate from the delivery status and sends no new
 webhook:
 
 ```powershell
@@ -651,13 +704,15 @@ Invalid run UUIDs return `400`; unknown runs return `404`.
 
 | Effect status | Meaning |
 | --- | --- |
-| `MATCH` | Both receiver-reported counters equal the scenario's targets |
-| `MISMATCH` | Valid receiver evidence was obtained, but at least one counter differs |
+| `MATCH` | Receiver-reported counters and any profile-state target match |
+| `MISMATCH` | Valid receiver evidence was obtained, but a counter or profile state differs |
 | `UNVERIFIED` | The run is unfinished, evidence is missing, or receiver inspection is unavailable/unsupported/invalid |
 
 The target is one processed event and one notification for `HAPPY_PATH`,
 `DUPLICATE_DELIVERY`, and `TRANSIENT_FAILURE`; `INVALID_SIGNATURE` targets zero
-of each. The mode label does not determine the result. A BROKEN receiver can
+of each. `OUT_OF_ORDER` targets two processed events, no welcome notifications,
+and exactly one profile at the newest event's version, name, user and event ID.
+The mode label does not determine the result. A BROKEN receiver can
 match a single delivery but mismatch three duplicates. An HTTP-accepted run
 can have mismatching effects, while a timed-out delivery can still have its
 one expected effect.
@@ -670,10 +725,15 @@ deadline, 16 KiB response cap, no redirects, and no system proxy. It does not
 retry or hold a database transaction during HTTP.
 
 The supported demo protocol requires HTTP `200`, JSON, and exactly one
-`X-HookFault-Receiver: demo-v1` response header. The body must contain the same
+`X-HookFault-Receiver` response header. `demo-v1` supports legacy counters-only
+inspection; `demo-v2` additionally supplies a bounded `profiles` array and is
+required to verify out-of-order profile state. The body must contain the same
 canonical `runId`, a known `SAFE`/`BROKEN` mode, and two nonnegative integer
 counters. Missing/extra/duplicate fields, trailing JSON, invalid counters,
-and another run's data are not accepted as observations. The header identifies
+and another run's data are not accepted as observations. Version 2 allows up to
+two distinct user profiles, each with a canonical user/event UUID, positive
+integer version and bounded display name. More than one profile cannot match
+this scenario's single-user target. The header identifies
 the protocol, not authenticated receiver identity; use trusted local receivers.
 
 Unavailable inspection reports `UNVERIFIED` with a bounded reason such as
@@ -709,13 +769,13 @@ creates a new report ID; it does not send another webhook, resume retries, or
 reset the receiver. An unfinished run can be reported, but incomplete checks
 remain `UNVERIFIED`.
 
-Rule version 2 evaluates two checks, preserving version 1's completed-scenario
-criteria and explicitly treating timed-out/interrupted execution as unverified:
+Rule version 3 evaluates two checks, preserving earlier completed-scenario
+criteria and stopped-run handling while adding versioned profile-state evidence:
 
 | Check | Evidence required for `PASS` |
 | --- | --- |
 | `DELIVERY_EXPECTATION` | Complete successful HTTP responses for every planned happy-path/duplicate delivery, a final successful response within the transient retry policy, or a complete HTTP 401 for the invalid-signature scenario |
-| `RECEIVER_EFFECTS` | Both receiver counters equal the scenario target: one processed event and notification, or zero of each for invalid signatures |
+| `RECEIVER_EFFECTS` | Receiver counters and any profile target match: one processed event/notification for single-event scenarios, zero for invalid signatures, or two events/no notifications plus the newest profile for out-of-order updates |
 
 The overall verdict is `FAIL` if either check has a confirmed contradiction,
 `PASS` only if both checks pass, and `UNVERIFIED` otherwise. A complete unexpected
@@ -734,7 +794,8 @@ Each check includes a stable reason, a plain-language explanation, and reference
 to the captured attempt IDs or observation timestamp. The report stores run,
 endpoint, and event IDs; attempt outcomes, statuses, durations, and timestamps;
 expected/observed counters and receiver mode; and the observation's availability
-reason. It excludes payloads, destination URLs, response bodies, and signing
+reason. Out-of-order reports also capture the minimal fictional profile-state
+values being compared. It excludes complete event payloads, destination URLs, response bodies, and signing
 material. Snapshots are limited to 64 KiB and persisted with the policy version
 in Flyway migration V8.
 
@@ -754,8 +815,8 @@ no reports has an empty history; unknown runs/reports return `404`. Responses
 use `Cache-Control: no-store`. Offset pages are not a frozen snapshot during
 concurrent report creation.
 
-Previously stored version 1 reports remain readable without re-evaluation or
-new fields being added to their delivery snapshots. New version 2 reports also
+Previously stored version 1 and 2 reports remain readable without re-evaluation
+or optional new fields being added to their delivery snapshots. New reports
 capture the run's configured execution budget when available. Reset deletes
 receiver-side state for that run only; it does not delete backend run records,
 attempts, or stored report evidence.
@@ -868,12 +929,13 @@ readability):
 | --- | --- |
 | `schemaVersion` | Envelope format version; currently `1` |
 | `id` | Logical event UUID, retained when the same event is sent again |
-| `type` | Event kind; currently `demo.user.created` |
+| `type` | `demo.user.created` or `demo.user.profile.updated` |
 | `occurredAt` | Original event time as a UTC ISO-8601 instant |
 | `runId` | Scenario-run UUID supplied by the caller |
-| `payload` | Typed fictional user data: UUID `userId` and `displayName` |
+| `payload` | Typed fictional user data: UUID `userId`, `displayName`, and a positive integer `version` for profile updates only |
 
-All six envelope fields and both payload fields are required. Unsupported
+All six envelope fields and the user/name payload fields are required. Profile
+updates additionally require `version`; created events omit it. Unsupported
 versions and event types are rejected when reading the model. `displayName`
 must be non-blank and at most 100 characters. Use fictional data only; the
 built-in factory uses the label `Demo user`.
@@ -989,8 +1051,11 @@ Use the event's `runId` to inspect or clear only that run on the demo receiver:
 
 Both inspection responses additionally include the receiver's `mode`.
 Each endpoint operates only on the current mode's tables.
-The run snapshot GET additionally returns `X-HookFault-Receiver: demo-v1` for
-the backend's explicit effect-verification client. Its JSON fields are unchanged.
+The run snapshot GET additionally returns `X-HookFault-Receiver: demo-v2` and
+a `profiles` array for the backend's explicit effect-verification client.
+The array contains up to two profile records, ordered by user ID; an exact
+single-user target can only match exactly one record. Unknown/reset runs have
+an empty array. All fields are read together in one database snapshot.
 
 A valid but unknown run returns zero counts. Resetting it is a no-op. An invalid
 UUID returns `400`. There is no bulk reset. Use these endpoints only on the local
@@ -1008,7 +1073,7 @@ Invoke-RestMethod $runUrl
 ```
 
 Inspection reads both counts in one database snapshot. Reset removes the
-notifications, processed IDs, and fault counters in one transaction. Processing
+profile state, notifications, processed IDs, and fault counters in one transaction. Processing
 and resets within the same mode/run are serialized in PostgreSQL; a valid delivery that runs
 after reset can populate the run again. Pause deliveries before resetting
 when you want the run to stay empty.
@@ -1021,6 +1086,12 @@ rows. Database constraints also enforce the fixed fault limits.
 preserves the published V1/V2 migrations and all SAFE records. BROKEN assigns
 a new processing UUID per accepted delivery instead of deduplicating on event
 identity. Processing and its fictional notification still commit together.
+
+`V4__create_profile_state.sql` adds mode-isolated profile tables without changing
+old receipts, notifications, fault budgets, or published migrations. SAFE claims
+an event and applies its version-guarded profile upsert atomically. BROKEN records
+each delivery and replaces profile state with the last arrival. Profile reset
+is scoped to the current mode/run and leaves other modes/runs untouched.
 
 ## Signed Webhook Delivery
 
@@ -1191,6 +1262,11 @@ terminal `TIMED_OUT`/`INTERRUPTED` run states. It permits report rule versions
 1 and 2, using version 2 for new reports without rewriting version 1 rows,
 their JSON snapshots, timestamps, or conclusions. Earlier migrations are unchanged.
 
+`V10__add_out_of_order_scenario.sql` adds an immutable ordered event plan per run,
+backfills existing single-event bytes without reserialization, permits the fixed
+two-delivery out-of-order scenario, and enables report rule version 3. Existing
+run columns, attempts, and version 1/2 report snapshots remain unchanged.
+
 ## Tests
 
 With Docker Desktop running, execute from the repository root:
@@ -1262,6 +1338,14 @@ HTTP exchanges. `BoundedTestRunHttpTest` requires Docker and verifies real
 `429` responses without writes/sends, persisted deadline outcomes, database
 timeouts, V8 upgrades, and unchanged version 1 reports after receiver-state reset
 and version 2 report generation.
+
+Out-of-order tests cover distinct signed event identities, precommitted event
+plans, attempt-to-event mapping, partial inspection, write rollback before any
+send, legacy receiver capability, and final profile comparison despite identical
+HTTP/counter outcomes. Receiver tests verify real authenticated updates, stale
+and duplicate handling, concurrent SAFE updates, deliberate BROKEN regression,
+mode/run/reset isolation, and profile inspection bounds. Migration tests preserve
+legacy event bytes and reports. Both modules' complete suites require Docker.
 
 The startup integration tests launch the application on a random HTTP port and
 use a real PostgreSQL 16 database managed by Testcontainers. They verify the

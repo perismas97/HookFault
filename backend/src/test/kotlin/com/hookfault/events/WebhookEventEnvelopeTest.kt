@@ -26,24 +26,24 @@ class WebhookEventEnvelopeTest {
     @ParameterizedTest
     @ValueSource(strings = ["", "   ", "\t", "\r\n", "\u00a0"])
     fun rejectsBlankDemoNamesWithoutEchoingThem(name: String) {
-        assertThatThrownBy { DemoUserCreatedPayload(UUID.randomUUID(), name) }
+        assertThatThrownBy { DemoUserPayload(UUID.randomUUID(), name) }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessage("Demo display name must be non-blank and at most 100 characters")
     }
 
     @Test
     fun acceptsTheNameLengthBoundary() {
-        assertThat(DemoUserCreatedPayload(UUID.randomUUID(), "x".repeat(100)).displayName).hasSize(100)
+        assertThat(DemoUserPayload(UUID.randomUUID(), "x".repeat(100)).displayName).hasSize(100)
     }
 
     @Test
     fun rejectsOverlongNamesWithoutEchoingTheirContents() {
-        assertThatThrownBy { DemoUserCreatedPayload(UUID.randomUUID(), "do-not-expose".repeat(10)) }
+        assertThatThrownBy { DemoUserPayload(UUID.randomUUID(), "do-not-expose".repeat(10)) }
             .isInstanceOf(IllegalArgumentException::class.java).hasMessageNotContaining("do-not-expose")
     }
 
     private fun event(): WebhookEventEnvelope = WebhookEventEnvelope(
         1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, Instant.parse("2026-11-06T10:00:00Z"),
-        UUID.randomUUID(), DemoUserCreatedPayload(UUID.randomUUID(), "Demo user"),
+        UUID.randomUUID(), DemoUserPayload(UUID.randomUUID(), "Demo user"),
     )
 }

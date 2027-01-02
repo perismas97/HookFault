@@ -29,7 +29,7 @@ import java.util.UUID
 )
 class ReliabilityReportController(private val service: ReliabilityReportService) {
     @PostMapping("/api/v1/test-runs/{id}/reports", produces = [MediaType.APPLICATION_JSON_VALUE])
-    @Operation(summary = "Generate a reliability report", description = "Captures delivery evidence and, for completed execution, one bounded live receiver inspection. Evaluates rule version 2 and stores an immutable report. Does not send another webhook. Each POST creates a new snapshot; pending, stopped, or unavailable evidence produces UNVERIFIED checks, not inferred success. Existing version 1 snapshots are read without re-evaluation.")
+    @Operation(summary = "Generate a reliability report", description = "Captures delivery evidence and, for completed execution, one bounded live receiver inspection. Rule version 3 also compares the final profile version, name, user and event identity for OUT_OF_ORDER. Stores an immutable snapshot without resending. Pending, stopped, unsupported or unavailable evidence stays UNVERIFIED. Existing version 1 and 2 snapshots are read without re-evaluation.")
     @ApiResponse(responseCode = "201", description = "Report stored, including FAIL or UNVERIFIED verdicts.")
     fun generate(@PathVariable("id") value: String): ResponseEntity<ReliabilityReport> {
         val report = service.generate(parse(value, false))

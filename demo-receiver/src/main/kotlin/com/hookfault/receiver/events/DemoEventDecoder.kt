@@ -9,7 +9,10 @@ import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
-internal data class DemoUserCreated(val runId: UUID, val eventId: UUID, val userId: UUID)
+internal sealed interface DemoEvent { val runId: UUID; val eventId: UUID; val userId: UUID }
+internal data class DemoUserCreated(override val runId: UUID, override val eventId: UUID, override val userId: UUID) : DemoEvent
+internal data class DemoProfileUpdated(override val runId: UUID, override val eventId: UUID, override val userId: UUID,
+    val version: Int, val displayName: String) : DemoEvent
 
 @Component
 internal class DemoEventDecoder(objectMapper: ObjectMapper) {
@@ -17,14 +20,15 @@ internal class DemoEventDecoder(objectMapper: ObjectMapper) {
         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
-    fun decode(body: ByteArray): DemoUserCreated? {
+    fun decode(body: ByteArray): DemoEvent? {
         val event = try {
             reader.readTree(body)
         } catch (_: JacksonException) {
             return null
         }
         if (!event.isObject || !event.path("schemaVersion").isInt || event.path("schemaVersion").asInt() != 1) return null
-        if (event.text("type") != "demo.user.created") return null
+        val type = event.text("type")
+        if (type !in setOf("demo.user.created", "demo.user.profile.updated")) return null
         val occurredAt = event.text("occurredAt") ?: return null
         try {
             Instant.parse(occurredAt)
@@ -38,7 +42,13 @@ internal class DemoEventDecoder(objectMapper: ObjectMapper) {
         val userId = payload.uuid("userId") ?: return null
         val name = payload.text("displayName") ?: return null
         if (name.isBlank() || name.length > 100) return null
-        return DemoUserCreated(runId, eventId, userId)
+        return if (type == "demo.user.created") {
+            if (payload.has("version")) null else DemoUserCreated(runId, eventId, userId)
+        } else {
+            val version = payload.path("version")
+            if (!version.isIntegralNumber || !version.canConvertToInt() || version.asInt() <= 0) null
+            else DemoProfileUpdated(runId, eventId, userId, version.asInt(), name)
+        }
     }
 
     private fun JsonNode.text(field: String): String? =

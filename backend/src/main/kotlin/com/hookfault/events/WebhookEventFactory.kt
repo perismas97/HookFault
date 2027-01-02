@@ -12,7 +12,12 @@ class WebhookEventFactory(private val clock: Clock) {
         type = WebhookEventType.DEMO_USER_CREATED,
         occurredAt = clock.instant(),
         runId = runId,
-        payload = DemoUserCreatedPayload(userId, "Demo user"),
+        payload = DemoUserPayload(userId, "Demo user"),
+    )
+
+    fun profileUpdated(runId: UUID, userId: UUID, version: Int, displayName: String): WebhookEventEnvelope = WebhookEventEnvelope(
+        WEBHOOK_EVENT_SCHEMA_VERSION, UUID.randomUUID(), WebhookEventType.DEMO_USER_PROFILE_UPDATED,
+        clock.instant(), runId, DemoUserPayload(userId, displayName, version),
     )
 }
 

@@ -55,4 +55,18 @@ class DemoEventDecoderTest {
         )
         for (body in invalid) assertThat(decoder.decode(body.toByteArray())).isNull()
     }
+
+    @Test
+    fun profileUpdatesRequireAnExplicitPositiveIntegerVersion() {
+        val profile = event.replace("demo.user.created", "demo.user.profile.updated")
+            .replace("\"payload\": {", "\"payload\": {\"version\": 2,")
+        val decoded = decoder.decode(profile.toByteArray()) as DemoProfileUpdated
+        assertThat(decoded.version).isEqualTo(2)
+        assertThat(decoded.displayName).isEqualTo("Demo \u03b1")
+        listOf("0", "-1", "1.5", "\"2\"", "true", "null", "2147483648").forEach {
+            assertThat(decoder.decode(profile.replace("\"version\": 2", "\"version\": $it").toByteArray())).isNull()
+        }
+        assertThat(decoder.decode(event.replace("demo.user.created", "demo.user.profile.updated").toByteArray())).isNull()
+        assertThat(decoder.decode(profile.replace("demo.user.profile.updated", "demo.user.created").toByteArray())).isNull()
+    }
 }

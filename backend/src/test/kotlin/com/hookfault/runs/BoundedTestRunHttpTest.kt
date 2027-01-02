@@ -12,6 +12,8 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT
@@ -149,7 +151,7 @@ class BoundedTestRunHttpTest @Autowired constructor(
         val id = UUID.fromString(run.path("id").asString())
         assertThat(effects[id]?.get()).isEqualTo(1)
         val report = report(id)
-        assertThat(report.path("ruleVersion").asInt()).isEqualTo(2)
+        assertThat(report.path("ruleVersion").asInt()).isEqualTo(3)
         assertThat(report.path("verdict").asString()).isEqualTo("UNVERIFIED")
         assertThat(report.path("delivery").path("executionTimeoutMs").asLong()).isEqualTo(800)
         assertThat(report.path("effects").path("reason").asString()).isEqualTo("EXECUTION_NOT_COMPLETED")
@@ -192,17 +194,18 @@ class BoundedTestRunHttpTest @Autowired constructor(
         assertThat(deliveries.get()).isEqualTo(count)
     }
 
-    @Test
-    fun versionOneReportsRemainReadableAndFrozenAfterResetAndNewReportGeneration() {
+    @ParameterizedTest
+    @ValueSource(ints = [1, 2])
+    fun legacyReportsRemainReadableAndFrozenAfterResetAndNewReportGeneration(version: Int) {
         val run = execute(endpoint("/webhooks"))
         val runId = UUID.fromString(run.path("id").asString())
         val created = report(runId)
         val reportId = UUID.fromString(created.path("id").asString())
-        jdbc.update("""update webhook_reliability_reports set rule_version = 1,
-            content = jsonb_set(content, '{delivery}', (content->'delivery') - 'executionTimeoutMs') where id = ?""", reportId)
+        jdbc.update("""update webhook_reliability_reports set rule_version = ?,
+            content = jsonb_set(content, '{delivery}', (content->'delivery') - 'executionTimeoutMs') where id = ?""", version, reportId)
         val original = get("/api/v1/reliability-reports/$reportId").body()
         val originalRow = jdbc.queryForMap("select * from webhook_reliability_reports where id = ?", reportId)
-        assertThat(mapper.readTree(original).path("ruleVersion").asInt()).isEqualTo(1)
+        assertThat(mapper.readTree(original).path("ruleVersion").asInt()).isEqualTo(version)
         assertThat(mapper.readTree(original).path("delivery").has("executionTimeoutMs")).isFalse()
         effects[runId]?.set(0)
         assertThat(report(runId).path("verdict").asString()).isEqualTo("FAIL")
@@ -237,7 +240,7 @@ class BoundedTestRunHttpTest @Autowired constructor(
             val beforeRun = jdbc.queryForMap("select * from $schema.webhook_test_runs")
             val beforeReport = jdbc.queryForMap("select * from $schema.webhook_reliability_reports")
             val latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load()
-            assertThat(latest.migrate().migrationsExecuted).isEqualTo(1)
+            assertThat(latest.migrate().migrationsExecuted).isEqualTo(2)
             latest.validate()
             assertThat(latest.migrate().migrationsExecuted).isZero()
             val upgraded = jdbc.queryForMap("select * from $schema.webhook_test_runs")
@@ -248,7 +251,7 @@ class BoundedTestRunHttpTest @Autowired constructor(
             assertThatThrownBy { jdbc.update("update $schema.webhook_test_runs set execution_timeout_ms = 60001") }.isInstanceOf(DataIntegrityViolationException::class.java)
             assertThatThrownBy { jdbc.update("update $schema.webhook_test_runs set status = 'TIMED_OUT'") }.isInstanceOf(DataIntegrityViolationException::class.java)
             jdbc.update("update $schema.webhook_test_runs set status = 'TIMED_OUT', completed_at = CURRENT_TIMESTAMP, execution_timeout_ms = 800")
-            assertThatThrownBy { jdbc.update("update $schema.webhook_reliability_reports set rule_version = 3") }.isInstanceOf(DataIntegrityViolationException::class.java)
+            assertThatThrownBy { jdbc.update("update $schema.webhook_reliability_reports set rule_version = 4") }.isInstanceOf(DataIntegrityViolationException::class.java)
         } finally {
             check(schema.matches(Regex("execution_upgrade_[0-9a-f]{32}")))
             jdbc.execute("drop schema if exists $schema cascade")

@@ -420,6 +420,27 @@ class SignedWebhookHttpTest @Autowired internal constructor(
             .header("X-HookFault-Signature", "v1=${HexFormat.of().formatHex(digest)}")
     }
 
+    @Test
+    fun authenticatedProfileUpdatesKeepTheLatestVersionWithoutWelcomeNotifications() {
+        val newestId = UUID.randomUUID()
+        val olderId = UUID.randomUUID()
+        fun profile(id: UUID, version: Int, name: String) =
+            """{"schemaVersion":1,"id":"$id","type":"demo.user.profile.updated","occurredAt":"2026-11-06T10:00:00Z","runId":"$runId","payload":{"userId":"$userId","displayName":"$name","version":$version}}""".toByteArray()
+        val newest = profile(newestId, 2, "Current demo profile")
+        val older = profile(olderId, 1, "Previous demo profile")
+        assertThat(send(request(newest).build()).statusCode()).isEqualTo(401)
+        listOf(newest, older, newest, older).forEach { assertThat(send(signedRequest(bytes = it).build()).statusCode()).isEqualTo(204) }
+        val snapshot = objectMapper.readTree(send(runRequest(runId).GET().build()).body())
+        assertThat(snapshot.path("processedEventCount").asLong()).isEqualTo(2)
+        assertThat(snapshot.path("welcomeNotificationCount").asLong()).isZero()
+        assertThat(snapshot.path("profiles").size()).isEqualTo(1)
+        assertThat(snapshot.path("profiles").path(0).path("version").asInt()).isEqualTo(2)
+        assertThat(snapshot.path("profiles").path(0).path("eventId").asString()).isEqualTo(newestId.toString())
+        assertThat(snapshot.path("profiles").path(0).path("displayName").asString()).isEqualTo("Current demo profile")
+        assertThat(send(runRequest(runId).DELETE().build()).statusCode()).isEqualTo(204)
+        assertThat(objectMapper.readTree(send(runRequest(runId).GET().build()).body()).path("profiles").size()).isZero()
+    }
+
     private fun request(bytes: ByteArray, path: String = "/webhooks"): HttpRequest.Builder =
         HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
             .header("Content-Type", "application/json")
@@ -433,10 +454,10 @@ class SignedWebhookHttpTest @Autowired internal constructor(
     private fun assertRunSnapshot(run: UUID, events: Long, notifications: Long) {
         val response = send(runRequest(run).GET().build())
         assertThat(response.statusCode()).isEqualTo(200)
-        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v1")
+        assertThat(response.headers().firstValue("X-HookFault-Receiver")).contains("demo-v2")
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store")
         val snapshot = objectMapper.readTree(response.body())
-        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "processedEventCount", "welcomeNotificationCount", "mode")
+        assertThat(snapshot.propertyNames()).containsExactlyInAnyOrder("runId", "processedEventCount", "welcomeNotificationCount", "mode", "profiles")
         assertThat(snapshot.path("mode").asString()).isEqualTo("SAFE")
         assertThat(snapshot.path("runId").asString()).isEqualTo(run.toString())
         assertThat(snapshot.path("processedEventCount").asLong()).isEqualTo(events)

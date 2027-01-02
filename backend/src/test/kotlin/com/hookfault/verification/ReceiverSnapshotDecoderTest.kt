@@ -45,4 +45,31 @@ class ReceiverSnapshotDecoderTest {
         )
         invalid.forEach { assertThat(decoder.decode(it.toByteArray(), id)).isNull() }
     }
+
+    @Test
+    fun protocolTwoDistinguishesAnEmptyProfileSetFromUnsupportedInspection() {
+        val json = body().dropLast(1) + ",\"profiles\":[]}"
+        assertThat(decoder.decode(json.toByteArray(), id, true)?.profiles).isEmpty()
+        assertThat(decoder.decode(json.toByteArray(), id)).isNull()
+        assertThat(decoder.decode(body().toByteArray(), id, true)).isNull()
+        assertThat(decoder.decode(body().toByteArray(), id)?.profiles).isNull()
+    }
+
+    @Test
+    fun protocolTwoValidatesBoundedProfileStateAndExactIdentities() {
+        val user = UUID.randomUUID()
+        val event = UUID.randomUUID()
+        val profile = """{"userId":"$user","version":2,"displayName":"Current demo profile","eventId":"$event"}"""
+        fun snapshot(profiles: String) = (body().dropLast(1) + ",\"profiles\":$profiles}").toByteArray()
+        assertThat(decoder.decode(snapshot("[$profile]"), id, true)?.profiles)
+            .containsExactly(ReceiverProfileState(user, 2, "Current demo profile", event))
+        listOf("null", "{}", "[$profile,$profile]", "[$profile,$profile,$profile]",
+            "[${profile.replace("\"version\":2", "\"version\":0")}]",
+            "[${profile.replace("\"version\":2", "\"version\":2147483648")}]",
+            "[${profile.replace("Current demo profile", "x".repeat(101))}]",
+            "[${profile.replace(user.toString(), "1-1-1-1-1")}]",
+            "[${profile.dropLast(1)},\"extra\":true}]").forEach {
+            assertThat(decoder.decode(snapshot(it), id, true)).describedAs(it).isNull()
+        }
+    }
 }

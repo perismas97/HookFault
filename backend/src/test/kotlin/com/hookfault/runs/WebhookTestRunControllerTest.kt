@@ -3,7 +3,7 @@ package com.hookfault.runs
 import com.hookfault.api.ApiExceptionHandler
 import com.hookfault.delivery.WebhookAttemptOutcome
 import com.hookfault.endpoints.WebhookEndpointNotFoundException
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventType
 import com.hookfault.http.ApiRequestBodyLimitFilter
@@ -41,7 +41,7 @@ class WebhookTestRunControllerTest {
     private val run = WebhookTestRunResponse(
         id, endpoint, "HAPPY_PATH", WebhookTestRunStatus.HTTP_ACCEPTED, now, now,
         WebhookEventEnvelope(1, UUID.randomUUID(), WebhookEventType.DEMO_USER_CREATED, now, id,
-            DemoUserCreatedPayload(UUID.randomUUID(), "Demo user")),
+            DemoUserPayload(UUID.randomUUID(), "Demo user")),
         TestRunAttemptResponse(UUID.randomUUID(), 1, WebhookAttemptOutcome.HTTP_RESPONSE, 204, null, 15, now, now),
     )
 

@@ -1,6 +1,6 @@
 package com.hookfault.signing
 
-import com.hookfault.events.DemoUserCreatedPayload
+import com.hookfault.events.DemoUserPayload
 import com.hookfault.events.SerializedWebhookEvent
 import com.hookfault.events.WebhookEventEnvelope
 import com.hookfault.events.WebhookEventSerializer
@@ -33,7 +33,7 @@ class WebhookEventSignerTest {
         type = WebhookEventType.DEMO_USER_CREATED,
         occurredAt = Instant.parse("2026-11-06T10:00:00Z"),
         runId = UUID.fromString("00000000-0000-4000-8000-000000000002"),
-        payload = DemoUserCreatedPayload(UUID.fromString("00000000-0000-4000-8000-000000000003"), "Demo \u03b1"),
+        payload = DemoUserPayload(UUID.fromString("00000000-0000-4000-8000-000000000003"), "Demo \u03b1"),
     )
     private val event = serializer.serialize(envelope)
 

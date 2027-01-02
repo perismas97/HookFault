@@ -653,11 +653,11 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val responses = paths.path("/api/v1/test-runs").path("post").path("responses")
         for (code in listOf("201", "400", "404", "413", "415", "500", "503")) assertThat(responses.has(code)).isTrue()
         val schemas = doc.path("components").path("schemas")
-        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(14)
+        assertThat(schemas.path("WebhookTestRunResponse").path("properties").size()).isEqualTo(15)
         assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("signatureReaction")).isTrue()
         assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("retryOutcome")).isTrue()
         assertThat(schemas.path("WebhookTestRunResponse").path("properties").has("maxAttempts")).isTrue()
-        assertThat(schemas.path("TestRunAttemptResponse").path("properties").size()).isEqualTo(8)
+        assertThat(schemas.path("TestRunAttemptResponse").path("properties").size()).isEqualTo(9)
         assertThat(schemas.path("WebhookTestRunSummary").path("properties").size()).isEqualTo(10)
         assertThat(schemas.path("WebhookTestRunListResponse").path("properties").size()).isEqualTo(4)
         assertThat(schemas.path("TestRunAttemptListResponse").path("properties").size()).isEqualTo(5)
@@ -667,7 +667,7 @@ class WebhookTestRunHttpTest @Autowired constructor(
         val scenarioProperty = schemas.path("ExecuteWebhookTestRunRequest").path("properties").path("scenario")
         val scenarioRef = scenarioProperty.path("\$ref").asString()
         val scenarioSchema = if (scenarioRef.isEmpty()) scenarioProperty else schemas.path(scenarioRef.substringAfterLast('/'))
-        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY", "INVALID_SIGNATURE", "TRANSIENT_FAILURE")
+        assertThat(scenarioSchema.path("enum").values().map { it.asString() }).containsExactly("HAPPY_PATH", "DUPLICATE_DELIVERY", "INVALID_SIGNATURE", "OUT_OF_ORDER", "TRANSIENT_FAILURE")
     }
 
     private fun register(verifySignature: Boolean = true, handler: HttpHandler): UUID {

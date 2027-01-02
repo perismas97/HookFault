@@ -25,7 +25,7 @@ import java.util.UUID
 
 @RestController
 @RequestMapping("/api/v1/test-runs", produces = [MediaType.APPLICATION_JSON_VALUE])
-@Tag(name = "Test runs", description = "Execute and inspect bounded single-event webhook scenarios.")
+@Tag(name = "Test runs", description = "Execute and inspect bounded webhook scenarios.")
 @ApiResponses(
     ApiResponse(responseCode = "400", description = "Invalid input, run ID, pagination, or disallowed stored destination.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
     ApiResponse(responseCode = "404", description = "Endpoint or run does not exist.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))]),
@@ -36,7 +36,7 @@ import java.util.UUID
 )
 class WebhookTestRunController(private val service: WebhookTestRunService) {
     @PostMapping(consumes = [MediaType.APPLICATION_JSON_VALUE])
-    @Operation(summary = "Execute a webhook test run", description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event three times; INVALID_SIGNATURE sends once with a corrupted HMAC. Only TRANSIENT_FAILURE retries, up to three total attempts with 500 ms and 1 s waits, for HTTP 408/429/500/502/503/504, TIMEOUT or NETWORK_ERROR. Execution is fail-fast admission limited per backend process, with a shared monotonic budget for sends and backoff (defaults: 4 active runs, 20 s). Stopped runs retain attempts and finish as TIMED_OUT or INTERRUPTED, not HTTP_ACCEPTED. HTTP_ACCEPTED describes delivery, not consumer effects or a passed security test.")
+    @Operation(summary = "Execute a webhook test run", description = "HAPPY_PATH sends once; DUPLICATE_DELIVERY sends the same event three times; INVALID_SIGNATURE sends once with a corrupted HMAC; OUT_OF_ORDER delivers distinct profile updates version 2 then 1 for the same fictional user. Only TRANSIENT_FAILURE retries, up to three total attempts with 500 ms and 1 s waits, for HTTP 408/429/500/502/503/504, TIMEOUT or NETWORK_ERROR. All event bytes are committed before sending. Execution is admission limited per backend process, with one monotonic budget (defaults: 4 active runs, 20 s). Stopped runs retain evidence as TIMED_OUT or INTERRUPTED. HTTP_ACCEPTED describes delivery, not correct consumer effects.")
     @ApiResponse(responseCode = "201", description = "Run created, including runs whose delivery failed.", headers = [Header(name = "Location", description = "Relative URL for this run.", schema = Schema(type = "string"))])
     @ApiResponse(responseCode = "415", description = "Send application/json.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
     @ApiResponse(responseCode = "503", description = "No demo signing key configured.", content = [Content(mediaType = "application/problem+json", schema = Schema(implementation = ApiErrorResponse::class))])
